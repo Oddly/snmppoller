@@ -33,18 +33,19 @@ type ClientConfig struct {
 }
 
 func NewClient(cfg ClientConfig, logger *zap.Logger) *Client {
-	s := &gosnmp.GoSNMP{
-		Target:    cfg.Target,
-		Port:      cfg.Port,
-		Community: cfg.Community,
-		Version:   cfg.Version,
-		Timeout:   cfg.Timeout,
-		Retries:   cfg.Retries,
-	}
-
 	maxReps := cfg.MaxRepetitions
 	if maxReps == 0 {
 		maxReps = 25
+	}
+
+	s := &gosnmp.GoSNMP{
+		Target:         cfg.Target,
+		Port:           cfg.Port,
+		Community:      cfg.Community,
+		Version:        cfg.Version,
+		Timeout:        cfg.Timeout,
+		Retries:        cfg.Retries,
+		MaxRepetitions: maxReps,
 	}
 
 	return &Client{
@@ -61,7 +62,10 @@ func (c *Client) Connect() error {
 }
 
 func (c *Client) Close() error {
-	return c.snmp.Conn.Close()
+	if c.snmp.Conn != nil {
+		return c.snmp.Conn.Close()
+	}
+	return nil
 }
 
 // Get performs an SNMP GET for the given OIDs.
