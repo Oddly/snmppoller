@@ -1,0 +1,30 @@
+otlp:
+  endpoint: "localhost:4317"
+  insecure: true
+
+discovery:
+  devices:
+    - endpoint: "udp://localhost:1161"
+      community: "public"
+      version: "v2c"
+
+collection_interval: 60s
+timeout: 10s
+retries: 2
+
+profiles_dir: "profiles"
+
+counters:
+  compute_rate: true
+  rate_unit: "per_second"
+  suppress_first_value: true
+
+snmp:
+  getbulk:
+    max_repetitions: 25
+    auto_reduce_on_toobig: true
+
+interface_filter:
+  exclude_types: [24, 1]
+  exclude_names_regex: ["^Vl", "^Nu", "^Lo"]
+  exclude_oper_down: false

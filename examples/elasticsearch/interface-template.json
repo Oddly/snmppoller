@@ -1,0 +1,41 @@
+{
+  "index_patterns": ["metrics-snmp.interface-*"],
+  "template": {
+    "settings": {
+      "index": {
+        "mode": "time_series",
+        "routing_path": ["device.ip", "interface.name"],
+        "time_series": {
+          "start_time": "2024-01-01T00:00:00Z",
+          "end_time": "2099-12-31T23:59:59Z"
+        }
+      }
+    },
+    "mappings": {
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "device.ip": { "type": "keyword", "time_series_dimension": true },
+        "device.name": { "type": "keyword" },
+        "device.vendor": { "type": "keyword" },
+        "device.type": { "type": "keyword" },
+        "device.profile": { "type": "keyword" },
+        "device.location": { "type": "keyword" },
+        "interface.name": { "type": "keyword", "time_series_dimension": true },
+        "interface.alias": { "type": "keyword" },
+        "interface.type": { "type": "keyword" },
+        "interface.speed": { "type": "long" },
+        "interface.mtu": { "type": "integer" },
+        "interface.oper_status": { "type": "byte" },
+        "interface.admin_status": { "type": "byte" },
+        "interface.bytes.receive.rate": { "type": "float", "time_series_metric": "gauge" },
+        "interface.bytes.transmit.rate": { "type": "float", "time_series_metric": "gauge" },
+        "interface.packets.receive.rate": { "type": "float", "time_series_metric": "gauge" },
+        "interface.packets.transmit.rate": { "type": "float", "time_series_metric": "gauge" },
+        "interface.errors.receive.rate": { "type": "float", "time_series_metric": "gauge" },
+        "interface.errors.transmit.rate": { "type": "float", "time_series_metric": "gauge" },
+        "interface.discards.receive.rate": { "type": "float", "time_series_metric": "gauge" },
+        "interface.discards.transmit.rate": { "type": "float", "time_series_metric": "gauge" }
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    volumes:
+      - ./examples/elasticsearch/collector-config.yaml:/etc/otelcol/config.yaml
+    ports:
+      - "4317:4317"
+    command: ["--config", "/etc/otelcol/config.yaml"]
+
+  snmpsim:
+    image: tandrup/snmpsim
+    volumes:
+      - ./test/snmprec:/usr/local/snmpsim/data
+    ports:
+      - "1161:161/udp"

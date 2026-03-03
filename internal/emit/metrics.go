@@ -1,0 +1,226 @@
+package emit
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
+	"go.uber.org/zap"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+// Emitter builds pmetric.Metrics and sends them over OTLP gRPC.
+type Emitter struct {
+	client pmetricotlp.GRPCClient
+	conn   *grpc.ClientConn
+	logger *zap.Logger
+}
+
+func NewEmitter(endpoint string, insecureTLS bool, logger *zap.Logger) (*Emitter, error) {
+	var opts []grpc.DialOption
+	if insecureTLS {
+		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}
+
+	conn, err := grpc.NewClient(endpoint, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("connecting to OTLP endpoint %s: %w", endpoint, err)
+	}
+
+	client := pmetricotlp.NewGRPCClient(conn)
+
+	return &Emitter{
+		client: client,
+		conn:   conn,
+		logger: logger,
+	}, nil
+}
+
+func (e *Emitter) Close() error {
+	return e.conn.Close()
+}
+
+// DeviceInfo holds device-level attributes for metric emission.
+type DeviceInfo struct {
+	IP          string
+	SysName     string
+	Vendor      string
+	DeviceType  string
+	ProfileName string
+	SysLocation string
+}
+
+// InterfaceMetrics holds the polled data for a single interface row.
+type InterfaceMetrics struct {
+	Name        string
+	Alias       string
+	Type        string
+	Speed       int64
+	MTU         int64
+	OperStatus  int64
+	AdminStatus int64
+
+	// Rate values — nil means not available (suppressed or invalid)
+	BytesRxRate    *float64
+	BytesTxRate    *float64
+	PacketsRxRate  *float64
+	PacketsTxRate  *float64
+	ErrorsRxRate   *float64
+	ErrorsTxRate   *float64
+	DiscardsRxRate *float64
+	DiscardsTxRate *float64
+}
+
+// SensorMetric holds the polled data for a single sensor reading.
+type SensorMetric struct {
+	MetricName string
+	Category   string
+	Index      string // for table sensors
+	Labels     map[string]string
+	Value      float64
+}
+
+// EmitInterfaceMetrics builds a pmetric.Metrics for one device's interface poll and sends it.
+func (e *Emitter) EmitInterfaceMetrics(ctx context.Context, device DeviceInfo, interfaces []InterfaceMetrics, pollTime time.Time) error {
+	if len(interfaces) == 0 {
+		return nil
+	}
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+
+	// Resource attributes
+	res := rm.Resource()
+	setResourceAttrs(res, device, "snmp.interface")
+
+	sm := rm.ScopeMetrics().AppendEmpty()
+	sm.Scope().SetName("snmppoller")
+	ts := pcommon.NewTimestampFromTime(pollTime)
+
+	for _, iface := range interfaces {
+		if iface.Name == "" {
+			continue
+		}
+
+		// Build common attribute set for this interface
+		attrs := buildInterfaceAttrs(iface)
+
+		// Always emit status gauges
+		addGaugeDP(sm, "interface.oper_status", float64(iface.OperStatus), ts, attrs)
+		addGaugeDP(sm, "interface.admin_status", float64(iface.AdminStatus), ts, attrs)
+
+		// Counter rates (only when available)
+		maybeAddGaugeDP(sm, "interface.bytes.receive.rate", iface.BytesRxRate, ts, attrs)
+		maybeAddGaugeDP(sm, "interface.bytes.transmit.rate", iface.BytesTxRate, ts, attrs)
+		maybeAddGaugeDP(sm, "interface.packets.receive.rate", iface.PacketsRxRate, ts, attrs)
+		maybeAddGaugeDP(sm, "interface.packets.transmit.rate", iface.PacketsTxRate, ts, attrs)
+		maybeAddGaugeDP(sm, "interface.errors.receive.rate", iface.ErrorsRxRate, ts, attrs)
+		maybeAddGaugeDP(sm, "interface.errors.transmit.rate", iface.ErrorsTxRate, ts, attrs)
+		maybeAddGaugeDP(sm, "interface.discards.receive.rate", iface.DiscardsRxRate, ts, attrs)
+		maybeAddGaugeDP(sm, "interface.discards.transmit.rate", iface.DiscardsTxRate, ts, attrs)
+	}
+
+	return e.export(ctx, md)
+}
+
+// EmitSensorMetrics builds a pmetric.Metrics for one device's sensor readings and sends it.
+func (e *Emitter) EmitSensorMetrics(ctx context.Context, device DeviceInfo, sensors []SensorMetric, pollTime time.Time) error {
+	if len(sensors) == 0 {
+		return nil
+	}
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+
+	res := rm.Resource()
+	setResourceAttrs(res, device, "snmp.sensor")
+
+	sm := rm.ScopeMetrics().AppendEmpty()
+	sm.Scope().SetName("snmppoller")
+	ts := pcommon.NewTimestampFromTime(pollTime)
+
+	for _, sensor := range sensors {
+		m := sm.Metrics().AppendEmpty()
+		m.SetName(sensor.MetricName)
+		g := m.SetEmptyGauge()
+		dp := g.DataPoints().AppendEmpty()
+		dp.SetTimestamp(ts)
+		dp.SetDoubleValue(sensor.Value)
+
+		// Sensor-level attributes
+		dp.Attributes().PutStr("sensor.category", sensor.Category)
+		if sensor.Index != "" {
+			dp.Attributes().PutStr("sensor.index", sensor.Index)
+		}
+		for k, v := range sensor.Labels {
+			dp.Attributes().PutStr(k, v)
+		}
+	}
+
+	return e.export(ctx, md)
+}
+
+func (e *Emitter) export(ctx context.Context, md pmetric.Metrics) error {
+	req := pmetricotlp.NewExportRequestFromMetrics(md)
+	_, err := e.client.Export(ctx, req)
+	if err != nil {
+		e.logger.Error("OTLP export failed", zap.Error(err))
+		return err
+	}
+	return nil
+}
+
+func setResourceAttrs(res pcommon.Resource, device DeviceInfo, dataset string) {
+	attrs := res.Attributes()
+	attrs.PutStr("device.ip", device.IP)
+	attrs.PutStr("device.name", device.SysName)
+	if device.Vendor != "" {
+		attrs.PutStr("device.vendor", device.Vendor)
+	}
+	if device.DeviceType != "" {
+		attrs.PutStr("device.type", device.DeviceType)
+	}
+	if device.ProfileName != "" {
+		attrs.PutStr("device.profile", device.ProfileName)
+	}
+	if device.SysLocation != "" {
+		attrs.PutStr("device.location", device.SysLocation)
+	}
+	attrs.PutStr("data_stream.dataset", dataset)
+}
+
+func buildInterfaceAttrs(iface InterfaceMetrics) pcommon.Map {
+	attrs := pcommon.NewMap()
+	attrs.PutStr("interface.name", iface.Name)
+	if iface.Alias != "" {
+		attrs.PutStr("interface.alias", iface.Alias)
+	}
+	if iface.Type != "" {
+		attrs.PutStr("interface.type", iface.Type)
+	}
+	attrs.PutInt("interface.speed", iface.Speed)
+	if iface.MTU > 0 {
+		attrs.PutInt("interface.mtu", iface.MTU)
+	}
+	return attrs
+}
+
+func addGaugeDP(sm pmetric.ScopeMetrics, name string, value float64, ts pcommon.Timestamp, attrs pcommon.Map) {
+	m := sm.Metrics().AppendEmpty()
+	m.SetName(name)
+	g := m.SetEmptyGauge()
+	dp := g.DataPoints().AppendEmpty()
+	dp.SetTimestamp(ts)
+	dp.SetDoubleValue(value)
+	attrs.CopyTo(dp.Attributes())
+}
+
+func maybeAddGaugeDP(sm pmetric.ScopeMetrics, name string, value *float64, ts pcommon.Timestamp, attrs pcommon.Map) {
+	if value != nil {
+		addGaugeDP(sm, name, *value, ts, attrs)
+	}
+}
