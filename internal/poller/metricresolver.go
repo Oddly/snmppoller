@@ -18,6 +18,7 @@ import (
 type ResolvedMetric struct {
 	Name       string            // Datadog metric name (e.g. "ifHCInOctets", "tcpCurrEstab")
 	MIB        string            // Source MIB (e.g. "IF-MIB", "TCP-MIB")
+	Table      string            // Source table OID (e.g. "1.3.6.1.2.1.14.10") — empty for scalars
 	Type       string            // gauge, rate, monotonic_count, monotonic_count_and_rate
 	Value      float64           // Gauge value or raw counter value
 	RateValue  *float64          // Computed rate (for rate/monotonic_count_and_rate types)
@@ -124,10 +125,16 @@ func (r *MetricResolver) resolveTable(mc *profile.DDMetricConfig, sysUpTime uint
 		return nil, nil
 	}
 
-	// Walk all symbol columns
-	symbolOIDs := make([]string, len(mc.Symbols))
-	for i, sym := range mc.Symbols {
-		symbolOIDs[i] = normalizeOIDDot(sym.OID)
+	// Collect walkable symbol OIDs — skip constant_value_one symbols (no OID to walk).
+	var symbolOIDs []string
+	for _, sym := range mc.Symbols {
+		if sym.OID != "" {
+			symbolOIDs = append(symbolOIDs, normalizeOIDDot(sym.OID))
+		}
+	}
+	if len(symbolOIDs) == 0 {
+		// All symbols are constant_value_one with no real OIDs — skip entirely.
+		return nil, nil
 	}
 
 	table, err := snmplib.WalkTable(r.client, symbolOIDs)
@@ -144,24 +151,36 @@ func (r *MetricResolver) resolveTable(mc *profile.DDMetricConfig, sysUpTime uint
 	metricType := effectiveType(mc.MetricType)
 	var results []ResolvedMetric
 
+	// Build a list of walkable symbols (those with OIDs).
+	type walkSym struct {
+		sym profile.DDSymbol
+		oid string
+	}
+	var walkSyms []walkSym
+	for _, sym := range mc.Symbols {
+		if sym.OID != "" {
+			walkSyms = append(walkSyms, walkSym{sym, normalizeOIDDot(sym.OID)})
+		}
+	}
+
 	for idx, row := range table {
 		tags := r.buildRowTags(mc.MetricTags, tagColumns, idx)
 
-		for i, sym := range mc.Symbols {
-			oid := symbolOIDs[i]
-			pdu, ok := row[oid]
+		for _, ws := range walkSyms {
+			pdu, ok := row[ws.oid]
 			if !ok {
 				continue
 			}
 
 			val := pduToFloat64(pdu)
-			if sym.ScaleFactor != 0 {
-				val *= sym.ScaleFactor
+			if ws.sym.ScaleFactor != 0 {
+				val *= ws.sym.ScaleFactor
 			}
 
 			rm := ResolvedMetric{
-				Name:       sym.Name,
+				Name:       ws.sym.Name,
 				MIB:        mc.MIB,
+				Table:      normalizeOIDDot(mc.Table.OID),
 				Type:       metricType,
 				Value:      val,
 				Tags:       copyTags(tags),
@@ -170,7 +189,7 @@ func (r *MetricResolver) resolveTable(mc *profile.DDMetricConfig, sysUpTime uint
 			}
 
 			if isCounterType(metricType) {
-				key := "dd." + oid + "." + idx
+				key := "dd." + ws.oid + "." + idx
 				rate, valid := r.rates.ComputeRate(
 					key, uint64(val), pollTime, sysUpTime, 0, 0)
 				if valid {

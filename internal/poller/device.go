@@ -332,7 +332,9 @@ func (p *DevicePoller) emitResolvedWithInterfaces(ctx context.Context, metrics [
 				}
 			}
 		} else if rm.DataStream == "snmp.device" {
-			deviceMetrics = append(deviceMetrics, toGenericMetric(rm))
+			gm := toGenericMetric(rm)
+			gm.MIB = "" // device scalars don't need MIB — one doc per device
+			deviceMetrics = append(deviceMetrics, gm)
 		} else {
 			otherByStream[rm.DataStream] = append(otherByStream[rm.DataStream], toGenericMetric(rm))
 		}
@@ -422,14 +424,17 @@ func toGenericMetric(rm ResolvedMetric) emit.GenericMetric {
 		Tags:      rm.Tags,
 		Index:     rm.Index,
 		MIB:       rm.MIB,
+		Table:     rm.Table,
 	}
 }
 
-// rowKey identifies a unique table row by MIB and index.
-type rowKey struct{ MIB, Index string }
+// rowKey identifies a unique table row by MIB, table OID, and index.
+// Two DDMetricConfig entries walking different tables (e.g. ospfIfTable vs
+// ospfNbrTable) within the same MIB must not be merged.
+type rowKey struct{ MIB, Table, Index string }
 
-// mergeByRow groups metrics by (MIB, Index), merges their tags (last wins),
-// and returns a sorted flat slice where same-row metrics are contiguous.
+// mergeByRow groups metrics by (MIB, Table, Index), merges their tags (last
+// wins), and returns a sorted flat slice where same-row metrics are contiguous.
 func mergeByRow(metrics []emit.GenericMetric) []emit.GenericMetric {
 	type mergedRow struct {
 		tags    map[string]string
@@ -440,7 +445,7 @@ func mergeByRow(metrics []emit.GenericMetric) []emit.GenericMetric {
 	var order []rowKey // preserve first-seen order
 
 	for i, gm := range metrics {
-		key := rowKey{gm.MIB, gm.Index}
+		key := rowKey{gm.MIB, gm.Table, gm.Index}
 		row := groups[key]
 		if row == nil {
 			row = &mergedRow{tags: map[string]string{}}
@@ -451,10 +456,13 @@ func mergeByRow(metrics []emit.GenericMetric) []emit.GenericMetric {
 		row.indices = append(row.indices, i)
 	}
 
-	// Sort by (MIB, Index) so same-row metrics are contiguous.
+	// Sort by (MIB, Table, Index) so same-row metrics are contiguous.
 	sort.Slice(order, func(i, j int) bool {
 		if order[i].MIB != order[j].MIB {
 			return order[i].MIB < order[j].MIB
+		}
+		if order[i].Table != order[j].Table {
+			return order[i].Table < order[j].Table
 		}
 		return order[i].Index < order[j].Index
 	})

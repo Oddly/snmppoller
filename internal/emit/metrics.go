@@ -93,6 +93,7 @@ type GenericMetric struct {
 	Tags       map[string]string
 	Index      string // row index for table metrics
 	MIB        string // source MIB (e.g. "IF-MIB", "TCP-MIB") — TSDS dimension
+	Table      string // source table OID — used for merge grouping, not emitted
 }
 
 // EmitDeviceMetrics sends scalar device-level metrics to the snmp.device data stream.
@@ -137,8 +138,8 @@ func (e *Emitter) EmitGenericMetrics(ctx context.Context, device DeviceInfo, dat
 		if end > len(metrics) {
 			end = len(metrics)
 		}
-		// Extend end to include the full (MIB, Index) group — never split a row.
-		for end < len(metrics) && metrics[end].MIB == metrics[end-1].MIB && metrics[end].Index == metrics[end-1].Index {
+		// Extend end to include the full (MIB, Table, Index) group — never split a row.
+		for end < len(metrics) && metrics[end].MIB == metrics[end-1].MIB && metrics[end].Table == metrics[end-1].Table && metrics[end].Index == metrics[end-1].Index {
 			end++
 		}
 		batch := metrics[start:end]
@@ -167,13 +168,16 @@ func (e *Emitter) EmitGenericMetrics(ctx context.Context, device DeviceInfo, dat
 func addGenericMetric(sm pmetric.ScopeMetrics, name string, gm GenericMetric, ts pcommon.Timestamp) {
 	attrs := pcommon.NewMap()
 	for k, v := range gm.Tags {
-		attrs.PutStr(k, v)
+		attrs.PutStr("tag."+k, v)
 	}
 	if gm.Index != "" {
 		attrs.PutStr("index", gm.Index)
 	}
 	if gm.MIB != "" {
 		attrs.PutStr("mib", gm.MIB)
+	}
+	if gm.Table != "" {
+		attrs.PutStr("table", gm.Table)
 	}
 
 	// For counter types that have a computed rate, emit the rate as a gauge.

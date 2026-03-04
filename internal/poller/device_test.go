@@ -500,20 +500,21 @@ func TestPoll_DDProfileInterfaceFiltering(t *testing.T) {
 }
 
 func TestMergeByRow(t *testing.T) {
-	// Simulate two DDMetricConfig entries walking the same hrStorageTable (same MIB)
-	// with different tag schemas. mergeByRow should collapse them by (MIB, Index)
+	// Simulate two DDMetricConfig entries walking the same hrStorageTable (same MIB+Table)
+	// with different tag schemas. mergeByRow should collapse them by (MIB, Table, Index)
 	// and merge their tags.
+	hrTable := ".1.3.6.1.2.1.25.2.3"
 	metrics := []emit.GenericMetric{
-		{Name: "hrStorageUsed", MIB: "HOST-RESOURCES-MIB", Index: "1", Value: 1024,
+		{Name: "hrStorageUsed", MIB: "HOST-RESOURCES-MIB", Table: hrTable, Index: "1", Value: 1024,
 			Tags: map[string]string{"storage_type": "hrStorageRam", "storage_descr": "Physical memory"}},
-		{Name: "hrStorageSize", MIB: "HOST-RESOURCES-MIB", Index: "1", Value: 4096,
+		{Name: "hrStorageSize", MIB: "HOST-RESOURCES-MIB", Table: hrTable, Index: "1", Value: 4096,
 			Tags: map[string]string{"storage_type": "hrStorageRam"}},
-		{Name: "hrStorageUsed", MIB: "HOST-RESOURCES-MIB", Index: "2", Value: 500,
+		{Name: "hrStorageUsed", MIB: "HOST-RESOURCES-MIB", Table: hrTable, Index: "2", Value: 500,
 			Tags: map[string]string{"storage_type": "hrStorageVirtualMemory"}},
-		{Name: "hrStorageSize", MIB: "HOST-RESOURCES-MIB", Index: "2", Value: 2000,
+		{Name: "hrStorageSize", MIB: "HOST-RESOURCES-MIB", Table: hrTable, Index: "2", Value: 2000,
 			Tags: map[string]string{"storage_type": "hrStorageVirtualMemory", "storage_descr": "Swap space"}},
 		// Different MIB entirely
-		{Name: "tcpCurrEstab", MIB: "TCP-MIB", Index: "", Value: 42,
+		{Name: "tcpCurrEstab", MIB: "TCP-MIB", Table: "", Index: "", Value: 42,
 			Tags: map[string]string{}},
 	}
 
@@ -580,12 +581,46 @@ func TestMergeByRow(t *testing.T) {
 	}
 }
 
-func TestMergeByRow_SameTagsShared(t *testing.T) {
-	// Verify that metrics in the same (MIB, Index) group share the same tag map
-	// (pointer equality), so OTLP exporter sees identical attributes.
+func TestMergeByRow_DifferentTablesNotMerged(t *testing.T) {
+	// Two DDMetricConfig entries in the same MIB but different tables must NOT
+	// be merged, even if they share the same row index.
 	metrics := []emit.GenericMetric{
-		{Name: "a", MIB: "X-MIB", Index: "1", Value: 1, Tags: map[string]string{"k": "v1"}},
-		{Name: "b", MIB: "X-MIB", Index: "1", Value: 2, Tags: map[string]string{"k": "v2"}},
+		{Name: "ospfIfState", MIB: "OSPF-MIB", Table: ".1.3.6.1.2.1.14.7", Index: "10.0.0.1.0", Value: 5,
+			Tags: map[string]string{"ospf_ip_addr": "10.0.0.1"}},
+		{Name: "ospfNbrState", MIB: "OSPF-MIB", Table: ".1.3.6.1.2.1.14.10", Index: "10.0.0.1.0", Value: 8,
+			Tags: map[string]string{"neighbor_ip": "10.0.0.1"}},
+	}
+
+	merged := mergeByRow(metrics)
+
+	if len(merged) != 2 {
+		t.Fatalf("expected 2 metrics (different tables), got %d", len(merged))
+	}
+
+	// Each metric should keep its own tags, NOT merged
+	for _, m := range merged {
+		if m.Name == "ospfIfState" {
+			if _, has := m.Tags["neighbor_ip"]; has {
+				t.Error("ospfIfState should NOT have neighbor_ip tag (different table)")
+			}
+			if m.Tags["ospf_ip_addr"] != "10.0.0.1" {
+				t.Error("ospfIfState should keep its own ospf_ip_addr tag")
+			}
+		}
+		if m.Name == "ospfNbrState" {
+			if _, has := m.Tags["ospf_ip_addr"]; has {
+				t.Error("ospfNbrState should NOT have ospf_ip_addr tag (different table)")
+			}
+		}
+	}
+}
+
+func TestMergeByRow_SameTagsShared(t *testing.T) {
+	// Verify that metrics in the same (MIB, Table, Index) group share the same
+	// tag map, so OTLP exporter sees identical attributes.
+	metrics := []emit.GenericMetric{
+		{Name: "a", MIB: "X-MIB", Table: ".1.2.3", Index: "1", Value: 1, Tags: map[string]string{"k": "v1"}},
+		{Name: "b", MIB: "X-MIB", Table: ".1.2.3", Index: "1", Value: 2, Tags: map[string]string{"k": "v2"}},
 	}
 	merged := mergeByRow(metrics)
 	if len(merged) != 2 {

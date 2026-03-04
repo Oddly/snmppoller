@@ -57,10 +57,11 @@ func (m *DDMetricConfig) IsScalar() bool {
 
 // DDSymbol represents an OID symbol reference.
 type DDSymbol struct {
-	OID         string  `yaml:"OID"`
-	Name        string  `yaml:"name"`
-	ScaleFactor float64 `yaml:"scale_factor"`
-	Format      string  `yaml:"format"` // mac_address, ip_address — deferred
+	OID             string  `yaml:"OID"`
+	Name            string  `yaml:"name"`
+	ScaleFactor     float64 `yaml:"scale_factor"`
+	Format          string  `yaml:"format"`           // mac_address, ip_address — deferred
+	ConstantValueOne bool   `yaml:"constant_value_one"` // emit 1 for each row (Datadog counting pattern)
 }
 
 // DDTableRef identifies the SNMP table being walked.
