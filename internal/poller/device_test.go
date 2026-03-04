@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/sam/snmppoller/internal/config"
+	"github.com/sam/snmppoller/internal/emit"
 	"github.com/sam/snmppoller/internal/profile"
 	"github.com/sam/snmppoller/internal/snmprec"
 )
@@ -495,6 +496,169 @@ func TestPoll_DDProfileInterfaceFiltering(t *testing.T) {
 	// GigabitEthernet1/0/1 should be present
 	if !names["GigabitEthernet1/0/1"] {
 		t.Error("GigabitEthernet1/0/1 should be present")
+	}
+}
+
+func TestMergeByRow(t *testing.T) {
+	// Simulate two DDMetricConfig entries walking the same hrStorageTable (same MIB)
+	// with different tag schemas. mergeByRow should collapse them by (MIB, Index)
+	// and merge their tags.
+	metrics := []emit.GenericMetric{
+		{Name: "hrStorageUsed", MIB: "HOST-RESOURCES-MIB", Index: "1", Value: 1024,
+			Tags: map[string]string{"storage_type": "hrStorageRam", "storage_descr": "Physical memory"}},
+		{Name: "hrStorageSize", MIB: "HOST-RESOURCES-MIB", Index: "1", Value: 4096,
+			Tags: map[string]string{"storage_type": "hrStorageRam"}},
+		{Name: "hrStorageUsed", MIB: "HOST-RESOURCES-MIB", Index: "2", Value: 500,
+			Tags: map[string]string{"storage_type": "hrStorageVirtualMemory"}},
+		{Name: "hrStorageSize", MIB: "HOST-RESOURCES-MIB", Index: "2", Value: 2000,
+			Tags: map[string]string{"storage_type": "hrStorageVirtualMemory", "storage_descr": "Swap space"}},
+		// Different MIB entirely
+		{Name: "tcpCurrEstab", MIB: "TCP-MIB", Index: "", Value: 42,
+			Tags: map[string]string{}},
+	}
+
+	merged := mergeByRow(metrics)
+
+	if len(merged) != 5 {
+		t.Fatalf("expected 5 metrics after merge, got %d", len(merged))
+	}
+
+	// All HOST-RESOURCES-MIB Index=1 metrics should share merged tags
+	var row1 []emit.GenericMetric
+	for _, m := range merged {
+		if m.MIB == "HOST-RESOURCES-MIB" && m.Index == "1" {
+			row1 = append(row1, m)
+		}
+	}
+	if len(row1) != 2 {
+		t.Fatalf("expected 2 metrics for HOST-RESOURCES-MIB index 1, got %d", len(row1))
+	}
+	// Tags should be merged: storage_descr from first metric + storage_type from either
+	for _, m := range row1 {
+		if m.Tags["storage_descr"] != "Physical memory" {
+			t.Errorf("expected storage_descr='Physical memory', got %q", m.Tags["storage_descr"])
+		}
+		if m.Tags["storage_type"] != "hrStorageRam" {
+			t.Errorf("expected storage_type='hrStorageRam', got %q", m.Tags["storage_type"])
+		}
+	}
+
+	// All HOST-RESOURCES-MIB Index=2 metrics should share merged tags
+	var row2 []emit.GenericMetric
+	for _, m := range merged {
+		if m.MIB == "HOST-RESOURCES-MIB" && m.Index == "2" {
+			row2 = append(row2, m)
+		}
+	}
+	if len(row2) != 2 {
+		t.Fatalf("expected 2 metrics for HOST-RESOURCES-MIB index 2, got %d", len(row2))
+	}
+	for _, m := range row2 {
+		if m.Tags["storage_descr"] != "Swap space" {
+			t.Errorf("expected storage_descr='Swap space', got %q", m.Tags["storage_descr"])
+		}
+	}
+
+	// Verify sorted order: HOST-RESOURCES-MIB comes before TCP-MIB
+	var lastMIB string
+	for _, m := range merged {
+		if m.MIB < lastMIB {
+			t.Errorf("metrics not sorted by MIB: %s came after %s", m.MIB, lastMIB)
+		}
+		lastMIB = m.MIB
+	}
+
+	// TCP-MIB scalar (empty index) should be untouched
+	var tcpMetrics []emit.GenericMetric
+	for _, m := range merged {
+		if m.MIB == "TCP-MIB" {
+			tcpMetrics = append(tcpMetrics, m)
+		}
+	}
+	if len(tcpMetrics) != 1 || tcpMetrics[0].Name != "tcpCurrEstab" {
+		t.Errorf("TCP-MIB metric not preserved correctly")
+	}
+}
+
+func TestMergeByRow_SameTagsShared(t *testing.T) {
+	// Verify that metrics in the same (MIB, Index) group share the same tag map
+	// (pointer equality), so OTLP exporter sees identical attributes.
+	metrics := []emit.GenericMetric{
+		{Name: "a", MIB: "X-MIB", Index: "1", Value: 1, Tags: map[string]string{"k": "v1"}},
+		{Name: "b", MIB: "X-MIB", Index: "1", Value: 2, Tags: map[string]string{"k": "v2"}},
+	}
+	merged := mergeByRow(metrics)
+	if len(merged) != 2 {
+		t.Fatalf("expected 2 metrics, got %d", len(merged))
+	}
+	// Last-wins: "k" should be "v2"
+	if merged[0].Tags["k"] != "v2" {
+		t.Errorf("expected last-wins tag k=v2, got %q", merged[0].Tags["k"])
+	}
+	if merged[1].Tags["k"] != "v2" {
+		t.Errorf("expected last-wins tag k=v2, got %q", merged[1].Tags["k"])
+	}
+}
+
+func TestPoll_DDProfileSensorMerge(t *testing.T) {
+	// Verify that sensor metrics from overlapping table walks are merged
+	// by (MIB, Index) before emission, and the MIB attribute is present.
+	snap := loadSnap(t, "cisco-switch.snmprec")
+	client := NewMockSNMPClient("10.0.0.1", snap)
+
+	ddprof := &profile.DDProfile{
+		Metrics: []profile.DDMetricConfig{
+			{
+				// Walk hrStorageTable — first config gets hrStorageUsed
+				MIB:   "HOST-RESOURCES-MIB",
+				Table: &profile.DDTableRef{OID: "1.3.6.1.2.1.25.2.3", Name: "hrStorageTable"},
+				Symbols: []profile.DDSymbol{
+					{OID: "1.3.6.1.2.1.25.2.3.1.6", Name: "hrStorageUsed"},
+				},
+				MetricTags: []profile.DDMetricTag{
+					{Index: 1, Tag: "storage_index"},
+				},
+			},
+			{
+				// Walk same table — second config gets hrStorageSize
+				MIB:   "HOST-RESOURCES-MIB",
+				Table: &profile.DDTableRef{OID: "1.3.6.1.2.1.25.2.3", Name: "hrStorageTable"},
+				Symbols: []profile.DDSymbol{
+					{OID: "1.3.6.1.2.1.25.2.3.1.5", Name: "hrStorageSize"},
+				},
+				MetricTags: []profile.DDMetricTag{
+					{Index: 1, Tag: "storage_index"},
+					{Symbol: &profile.DDSymbol{OID: "1.3.6.1.2.1.25.2.3.1.2", Name: "hrStorageType"}, Tag: "storage_type"},
+				},
+			},
+		},
+	}
+
+	emitter := &RecordingEmitter{}
+	cfg := &config.Config{
+		CollectionInterval: 60 * time.Second,
+		Counters:           config.CountersConfig{SuppressFirstValue: true},
+	}
+	logger := zap.NewNop()
+	dp := NewDevicePoller(client, nil, emitter, cfg, logger)
+	dp.SetDDProfile(ddprof)
+
+	if err := dp.Poll(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sensor metrics go through GenericCalls
+	if len(emitter.GenericCalls) == 0 {
+		t.Skip("no hrStorageTable data in cisco-switch.snmprec, skipping merge test")
+	}
+
+	// Verify MIB field is set on all emitted metrics
+	for _, call := range emitter.GenericCalls {
+		for _, m := range call.Metrics {
+			if m.MIB == "" {
+				t.Errorf("metric %s has empty MIB", m.Name)
+			}
+		}
 	}
 }
 

@@ -92,6 +92,7 @@ type GenericMetric struct {
 	Type       string   // gauge, rate, monotonic_count, monotonic_count_and_rate
 	Tags       map[string]string
 	Index      string // row index for table metrics
+	MIB        string // source MIB (e.g. "IF-MIB", "TCP-MIB") — TSDS dimension
 }
 
 // EmitDeviceMetrics sends scalar device-level metrics to the snmp.device data stream.
@@ -122,6 +123,8 @@ const maxMetricsPerBatch = 1000
 
 // EmitGenericMetrics sends metrics to an arbitrary data stream (e.g. snmp.interface, snmp.sensor).
 // Large metric sets are automatically chunked into batches to avoid exceeding gRPC message size limits.
+// Metrics are assumed to be sorted by (MIB, Index); batching never splits a group of metrics that
+// share the same (MIB, Index) across calls, so the OTLP→ES exporter can consolidate them into one doc.
 func (e *Emitter) EmitGenericMetrics(ctx context.Context, device DeviceInfo, dataset string, metrics []GenericMetric, pollTime time.Time) error {
 	if len(metrics) == 0 {
 		return nil
@@ -129,10 +132,14 @@ func (e *Emitter) EmitGenericMetrics(ctx context.Context, device DeviceInfo, dat
 
 	ts := pcommon.NewTimestampFromTime(pollTime)
 
-	for start := 0; start < len(metrics); start += maxMetricsPerBatch {
+	for start := 0; start < len(metrics); {
 		end := start + maxMetricsPerBatch
 		if end > len(metrics) {
 			end = len(metrics)
+		}
+		// Extend end to include the full (MIB, Index) group — never split a row.
+		for end < len(metrics) && metrics[end].MIB == metrics[end-1].MIB && metrics[end].Index == metrics[end-1].Index {
+			end++
 		}
 		batch := metrics[start:end]
 
@@ -151,6 +158,7 @@ func (e *Emitter) EmitGenericMetrics(ctx context.Context, device DeviceInfo, dat
 		if err := e.export(ctx, md); err != nil {
 			return err
 		}
+		start = end
 	}
 
 	return nil
@@ -163,6 +171,9 @@ func addGenericMetric(sm pmetric.ScopeMetrics, name string, gm GenericMetric, ts
 	}
 	if gm.Index != "" {
 		attrs.PutStr("index", gm.Index)
+	}
+	if gm.MIB != "" {
+		attrs.PutStr("mib", gm.MIB)
 	}
 
 	// For counter types that have a computed rate, emit the rate as a gauge.

@@ -1,0 +1,39 @@
+{
+  "index_patterns": ["metrics-snmp.device-*"],
+  "priority": 500,
+  "data_stream": {},
+  "template": {
+    "settings": {
+      "index": {
+        "mode": "time_series",
+        "routing_path": ["device.ip"],
+        "time_series": {
+          "start_time": "2024-01-01T00:00:00Z",
+          "end_time": "2099-12-31T23:59:59Z"
+        }
+      }
+    },
+    "mappings": {
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "device.ip": { "type": "keyword", "time_series_dimension": true },
+        "device.name": { "type": "keyword" },
+        "device.vendor": { "type": "keyword" },
+        "device.type": { "type": "keyword" },
+        "device.profile": { "type": "keyword" },
+        "device.location": { "type": "keyword" }
+      },
+      "dynamic_templates": [
+        {
+          "snmp_metrics": {
+            "path_match": "snmp.*",
+            "mapping": {
+              "type": "float",
+              "time_series_metric": "gauge"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

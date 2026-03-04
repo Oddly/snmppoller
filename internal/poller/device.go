@@ -3,6 +3,8 @@ package poller
 import (
 	"context"
 	"fmt"
+	"maps"
+	"sort"
 	"strconv"
 	"time"
 
@@ -378,9 +380,12 @@ func (p *DevicePoller) emitResolvedWithInterfaces(ctx context.Context, metrics [
 		}
 	}
 
-	// Emit other data streams (snmp.sensor, etc.)
+	// Emit other data streams (snmp.sensor, etc.) with row grouping.
+	// Metrics from the same (MIB, Index) are merged into a single row so the
+	// OTLP→ES exporter consolidates them into one document.
 	for stream, gms := range otherByStream {
-		if err := p.emitter.EmitGenericMetrics(ctx, p.deviceInfo, stream, gms, pollTime); err != nil {
+		merged := mergeByRow(gms)
+		if err := p.emitter.EmitGenericMetrics(ctx, p.deviceInfo, stream, merged, pollTime); err != nil {
 			p.logger.Error("emitting resolved metrics",
 				zap.String("stream", stream),
 				zap.Error(err))
@@ -416,7 +421,54 @@ func toGenericMetric(rm ResolvedMetric) emit.GenericMetric {
 		Type:      rm.Type,
 		Tags:      rm.Tags,
 		Index:     rm.Index,
+		MIB:       rm.MIB,
 	}
+}
+
+// rowKey identifies a unique table row by MIB and index.
+type rowKey struct{ MIB, Index string }
+
+// mergeByRow groups metrics by (MIB, Index), merges their tags (last wins),
+// and returns a sorted flat slice where same-row metrics are contiguous.
+func mergeByRow(metrics []emit.GenericMetric) []emit.GenericMetric {
+	type mergedRow struct {
+		tags    map[string]string
+		indices []int // positions in the original slice
+	}
+
+	groups := map[rowKey]*mergedRow{}
+	var order []rowKey // preserve first-seen order
+
+	for i, gm := range metrics {
+		key := rowKey{gm.MIB, gm.Index}
+		row := groups[key]
+		if row == nil {
+			row = &mergedRow{tags: map[string]string{}}
+			groups[key] = row
+			order = append(order, key)
+		}
+		maps.Copy(row.tags, gm.Tags)
+		row.indices = append(row.indices, i)
+	}
+
+	// Sort by (MIB, Index) so same-row metrics are contiguous.
+	sort.Slice(order, func(i, j int) bool {
+		if order[i].MIB != order[j].MIB {
+			return order[i].MIB < order[j].MIB
+		}
+		return order[i].Index < order[j].Index
+	})
+
+	out := make([]emit.GenericMetric, 0, len(metrics))
+	for _, key := range order {
+		row := groups[key]
+		for _, idx := range row.indices {
+			gm := metrics[idx]
+			gm.Tags = row.tags // all metrics in the group share the merged tag set
+			out = append(out, gm)
+		}
+	}
+	return out
 }
 
 func (p *DevicePoller) getSysUpTime() (uint32, error) {
