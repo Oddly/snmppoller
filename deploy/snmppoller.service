@@ -1,0 +1,17 @@
+[Unit]
+Description=SNMP Poller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/snmppoller -config /etc/snmppoller/config.yaml
+Restart=on-failure
+RestartSec=5
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

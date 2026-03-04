@@ -1,0 +1,35 @@
+# OTel Collector config — full Elasticsearch pipeline.
+# Pairs with the TSDS index templates in examples/elasticsearch/.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: "0.0.0.0:4317"
+
+processors:
+  batch:
+    send_batch_size: 1000
+    timeout: 10s
+
+exporters:
+  debug:
+    verbosity: basic
+
+  elasticsearch/snmp:
+    endpoints: ["https://localhost:9200"]
+    # api_key: "${ES_API_KEY}"
+    logs_index: "metrics-snmp"
+    mapping:
+      mode: ecs
+    flush:
+      bytes: 5000000
+    retry:
+      max_requests: 3
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [elasticsearch/snmp, debug]

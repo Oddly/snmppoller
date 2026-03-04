@@ -19,6 +19,12 @@ type Config struct {
 	Counters           CountersConfig   `yaml:"counters"`
 	SNMP               SNMPConfig       `yaml:"snmp"`
 	InterfaceFilter    InterfaceFilter  `yaml:"interface_filter"`
+	Metrics            MetricsConfig    `yaml:"metrics"`
+}
+
+type MetricsConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Listen  string `yaml:"listen"`
 }
 
 type OTLPConfig struct {
@@ -146,6 +152,10 @@ func Load(path string) (*Config, error) {
 			MaxRetries:        3,
 			RetryInitialDelay: 500 * time.Millisecond,
 		},
+		Metrics: MetricsConfig{
+			Enabled: true,
+			Listen:  ":9116",
+		},
 		Counters: CountersConfig{
 			ComputeRate:        true,
 			RateUnit:           "per_second",
@@ -176,6 +186,10 @@ func Load(path string) (*Config, error) {
 
 	if cfg.OTLP.Endpoint == "" {
 		return nil, fmt.Errorf("otlp.endpoint is required")
+	}
+
+	if cfg.Discovery.DiscoveryInterval == 0 && len(cfg.Discovery.Networks) > 0 {
+		cfg.Discovery.DiscoveryInterval = 5 * time.Minute
 	}
 
 	return cfg, nil

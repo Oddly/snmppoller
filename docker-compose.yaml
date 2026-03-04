@@ -13,3 +13,38 @@ services:
       - ./test/snmprec:/usr/local/snmpsim/data
     ports:
       - "1161:161/udp"
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:latest
+    profiles: ["clickhouse", "multi"]
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./examples/clickhouse/schema.sql:/docker-entrypoint-initdb.d/schema.sql
+
+  otel-collector-clickhouse:
+    image: otel/opentelemetry-collector-contrib:latest
+    profiles: ["clickhouse"]
+    volumes:
+      - ./examples/otel-collector/collector-clickhouse.yaml:/etc/otelcol/config.yaml
+    ports:
+      - "4317:4317"
+    command: ["--config", "/etc/otelcol/config.yaml"]
+    depends_on:
+      - clickhouse
+
+  otel-collector-multi:
+    image: otel/opentelemetry-collector-contrib:latest
+    profiles: ["multi"]
+    volumes:
+      - ./examples/otel-collector/collector-multi.yaml:/etc/otelcol/config.yaml
+    ports:
+      - "4317:4317"
+    command: ["--config", "/etc/otelcol/config.yaml"]
+    depends_on:
+      - clickhouse
+
+volumes:
+  clickhouse-data:

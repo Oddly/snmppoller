@@ -1,3 +1,6 @@
+# OTel Collector config for the default docker-compose stack.
+# Debug exporter enabled for troubleshooting; ES exporter commented out.
+
 receivers:
   otlp:
     protocols:
@@ -14,9 +17,20 @@ exporters:
   debug:
     verbosity: detailed
 
+  # Uncomment to send to Elasticsearch:
+  # elasticsearch/snmp:
+  #   endpoints: ["https://localhost:9200"]
+  #   api_key: "${ES_API_KEY}"
+  #   logs_index: "metrics-snmp"
+  #   mapping:
+  #     mode: ecs
+  #   flush:
+  #     bytes: 5000000
+
 service:
   pipelines:
     metrics:
       receivers: [otlp]
       processors: [batch]
       exporters: [debug]
+      # exporters: [elasticsearch/snmp, debug]

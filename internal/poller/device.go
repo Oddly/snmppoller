@@ -14,6 +14,7 @@ import (
 
 	"github.com/oddly/snmppoller/internal/config"
 	"github.com/oddly/snmppoller/internal/emit"
+	"github.com/oddly/snmppoller/internal/metrics"
 	"github.com/oddly/snmppoller/internal/profile"
 	snmplib "github.com/oddly/snmppoller/internal/snmp"
 )
@@ -155,9 +156,10 @@ func (p *DevicePoller) Run(ctx context.Context) {
 	}
 }
 
-// doPoll wraps Poll with device availability tracking.
+// doPoll wraps Poll with device availability tracking and Prometheus instrumentation.
 func (p *DevicePoller) doPoll(ctx context.Context, now time.Time) {
 	avail := p.config.SNMP.Availability
+	target := p.client.Target()
 
 	if p.deviceState == "unreachable" {
 		// Only probe at the unreachable interval.
@@ -177,20 +179,32 @@ func (p *DevicePoller) doPoll(ctx context.Context, now time.Time) {
 		p.deviceState = "reachable"
 		p.consecutiveFailures = 0
 		p.logger.Info("device reachable again")
+		metrics.Devices.WithLabelValues("unreachable").Dec()
+		metrics.Devices.WithLabelValues("reachable").Inc()
 	}
 
+	start := time.Now()
 	if err := p.Poll(ctx, now); err != nil {
 		p.logger.Error("poll failed", zap.Error(err))
+		metrics.PollErrors.WithLabelValues(target).Inc()
 		p.consecutiveFailures++
 		if avail.UnreachableThreshold > 0 && p.consecutiveFailures >= avail.UnreachableThreshold {
 			p.deviceState = "unreachable"
 			p.lastProbeTime = now
 			p.logger.Warn("device marked unreachable",
 				zap.Int("consecutive_failures", p.consecutiveFailures))
+			metrics.Devices.WithLabelValues("reachable").Dec()
+			metrics.Devices.WithLabelValues("unreachable").Inc()
 		}
 		return
 	}
 
+	elapsed := time.Since(start).Seconds()
+	profileName := p.deviceInfo.ProfileName
+	if profileName == "" {
+		profileName = "unknown"
+	}
+	metrics.PollDuration.WithLabelValues(target, profileName).Observe(elapsed)
 	p.consecutiveFailures = 0
 }
 

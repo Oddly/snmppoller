@@ -1,0 +1,34 @@
+# OTel Collector config — ClickHouse pipeline.
+# Pairs with the schema in examples/clickhouse/schema.sql.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: "0.0.0.0:4317"
+
+processors:
+  batch:
+    send_batch_size: 1000
+    timeout: 10s
+
+exporters:
+  debug:
+    verbosity: basic
+
+  clickhouse:
+    endpoint: "tcp://localhost:9000"
+    database: snmp
+    ttl: 90d
+    create_schema: true
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [clickhouse, debug]

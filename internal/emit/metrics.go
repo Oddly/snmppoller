@@ -2,6 +2,7 @@ package emit
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"time"
 
@@ -11,8 +12,12 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
+	grpcinsecure "google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+
+	"github.com/oddly/snmppoller/internal/config"
+	"github.com/oddly/snmppoller/internal/metrics"
 )
 
 // metricsExporter is the subset of pmetricotlp.GRPCClient needed by Emitter.
@@ -30,10 +35,23 @@ type Emitter struct {
 	retryInitialDelay time.Duration
 }
 
-func NewEmitter(endpoint string, insecureTLS bool, maxRetries int, retryInitialDelay time.Duration, logger *zap.Logger) (*Emitter, error) {
+func NewEmitter(endpoint string, insecureConn bool, tlsCfg *config.TLSConfig, maxRetries int, retryInitialDelay time.Duration, logger *zap.Logger) (*Emitter, error) {
 	var opts []grpc.DialOption
-	if insecureTLS {
-		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+
+	switch {
+	case tlsCfg != nil && tlsCfg.CertFile != "" && tlsCfg.KeyFile != "":
+		cert, err := tls.LoadX509KeyPair(tlsCfg.CertFile, tlsCfg.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("loading TLS cert/key: %w", err)
+		}
+		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+			Certificates: []tls.Certificate{cert},
+		})))
+		logger.Info("OTLP using TLS", zap.String("cert", tlsCfg.CertFile))
+	case insecureConn:
+		opts = append(opts, grpc.WithTransportCredentials(grpcinsecure.NewCredentials()))
+	default:
+		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{})))
 	}
 
 	conn, err := grpc.NewClient(endpoint, opts...)
@@ -308,16 +326,20 @@ func (e *Emitter) export(ctx context.Context, md pmetric.Metrics) error {
 
 		_, err := e.client.Export(ctx, req)
 		if err == nil {
+			metrics.OTLPExports.WithLabelValues("success").Inc()
 			return nil
 		}
 		lastErr = err
 
 		if !isRetryable(err) {
+			metrics.OTLPExports.WithLabelValues("fail").Inc()
 			e.logger.Error("OTLP export failed (non-retryable)", zap.Error(err))
 			return err
 		}
+		metrics.OTLPExports.WithLabelValues("retry").Inc()
 	}
 
+	metrics.OTLPExports.WithLabelValues("fail").Inc()
 	e.logger.Error("OTLP export failed after retries",
 		zap.Int("attempts", e.maxRetries+1),
 		zap.Error(lastErr))
