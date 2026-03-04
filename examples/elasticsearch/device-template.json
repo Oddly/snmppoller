@@ -6,11 +6,7 @@
     "settings": {
       "index": {
         "mode": "time_series",
-        "routing_path": ["device.ip"],
-        "time_series": {
-          "start_time": "2024-01-01T00:00:00Z",
-          "end_time": "2099-12-31T23:59:59Z"
-        }
+        "routing_path": ["device.ip"]
       }
     },
     "mappings": {
@@ -27,6 +23,7 @@
         {
           "snmp_metrics": {
             "path_match": "snmp.*",
+            "match_mapping_type": "double",
             "mapping": {
               "type": "float",
               "time_series_metric": "gauge"
