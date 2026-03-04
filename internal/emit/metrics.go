@@ -15,9 +15,15 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// metricsExporter is the subset of pmetricotlp.GRPCClient needed by Emitter.
+// Defined here so tests can provide a mock without implementing the sealed GRPCClient interface.
+type metricsExporter interface {
+	Export(ctx context.Context, request pmetricotlp.ExportRequest, opts ...grpc.CallOption) (pmetricotlp.ExportResponse, error)
+}
+
 // Emitter builds pmetric.Metrics and sends them over OTLP gRPC.
 type Emitter struct {
-	client            pmetricotlp.GRPCClient
+	client            metricsExporter
 	conn              *grpc.ClientConn
 	logger            *zap.Logger
 	maxRetries        int

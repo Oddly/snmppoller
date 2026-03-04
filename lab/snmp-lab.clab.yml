@@ -1,0 +1,29 @@
+name: snmp-lab
+
+topology:
+  nodes:
+    srl:
+      kind: nokia_srlinux
+      image: ghcr.io/nokia/srlinux:latest
+      startup-config: srl-config.cli
+
+    mikrotik:
+      kind: mikrotik_ros
+      image: iparchitechs/chr:stable
+
+    vjunos:
+      kind: juniper_vjunosrouter
+      image: 3roin/vr-vjunosrouter:23.2R1.15
+
+    otel-collector:
+      kind: linux
+      image: otel/opentelemetry-collector-contrib:latest
+      binds:
+        - collector-config.yaml:/etc/otelcol/config.yaml
+      cmd: --config /etc/otelcol/config.yaml
+      ports:
+        - 4317:4317
+
+  links:
+    - endpoints: ["srl:e1-1", "mikrotik:eth1"]
+    - endpoints: ["srl:e1-2", "vjunos:eth1"]

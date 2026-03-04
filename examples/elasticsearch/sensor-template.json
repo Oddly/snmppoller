@@ -18,11 +18,24 @@
         "device.type": { "type": "keyword" },
         "device.profile": { "type": "keyword" },
         "device.location": { "type": "keyword" },
+        "device.uptime": { "type": "float", "time_series_metric": "gauge" },
         "mib": { "type": "keyword", "time_series_dimension": true },
         "table": { "type": "keyword", "time_series_dimension": true },
-        "index": { "type": "keyword", "time_series_dimension": true }
+        "index": { "type": "keyword", "time_series_dimension": true },
+        "sensor.category": { "type": "keyword" },
+        "data_stream.dataset": { "type": "keyword" },
+        "data_stream.namespace": { "type": "keyword" },
+        "data_stream.type": { "type": "keyword" }
       },
       "dynamic_templates": [
+        {
+          "tags_as_keyword": {
+            "path_match": "tag.*",
+            "mapping": {
+              "type": "keyword"
+            }
+          }
+        },
         {
           "snmp_metrics": {
             "path_match": "snmp.*",

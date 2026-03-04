@@ -8,8 +8,8 @@ import (
 
 	"github.com/gosnmp/gosnmp"
 
-	"github.com/sam/snmppoller/internal/emit"
-	"github.com/sam/snmppoller/internal/snmprec"
+	"github.com/oddly/snmppoller/internal/emit"
+	"github.com/oddly/snmppoller/internal/snmprec"
 )
 
 // MockSNMPClient implements SNMPClient backed by snmprec snapshots.

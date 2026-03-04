@@ -1,0 +1,29 @@
+otlp:
+  endpoint: "localhost:4317"
+  insecure: true
+
+collection_interval: 30s
+timeout: 10s
+retries: 2
+
+profiles_dir: "profiles/datadog"
+
+counters:
+  compute_rate: true
+  rate_unit: per_second
+  suppress_first_value: true
+
+snmp:
+  getbulk:
+    max_repetitions: 25
+    auto_reduce_on_toobig: true
+
+interface_filter:
+  exclude_types: [24]
+  exclude_oper_down: false
+
+discovery:
+  networks:
+    - cidr: "172.20.20.0/24"
+      community: "public"
+      version: "2c"

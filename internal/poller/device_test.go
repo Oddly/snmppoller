@@ -8,10 +8,10 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/sam/snmppoller/internal/config"
-	"github.com/sam/snmppoller/internal/emit"
-	"github.com/sam/snmppoller/internal/profile"
-	"github.com/sam/snmppoller/internal/snmprec"
+	"github.com/oddly/snmppoller/internal/config"
+	"github.com/oddly/snmppoller/internal/emit"
+	"github.com/oddly/snmppoller/internal/profile"
+	"github.com/oddly/snmppoller/internal/snmprec"
 )
 
 const snmprecDir = "../../test/snmprec/"

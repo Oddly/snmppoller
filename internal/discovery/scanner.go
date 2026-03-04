@@ -9,8 +9,8 @@ import (
 	"github.com/gosnmp/gosnmp"
 	"go.uber.org/zap"
 
-	"github.com/sam/snmppoller/internal/config"
-	snmplib "github.com/sam/snmppoller/internal/snmp"
+	"github.com/oddly/snmppoller/internal/config"
+	snmplib "github.com/oddly/snmppoller/internal/snmp"
 )
 
 const (

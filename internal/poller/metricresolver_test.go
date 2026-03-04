@@ -9,8 +9,8 @@ import (
 	"github.com/gosnmp/gosnmp"
 	"go.uber.org/zap"
 
-	"github.com/sam/snmppoller/internal/profile"
-	snmplib "github.com/sam/snmppoller/internal/snmp"
+	"github.com/oddly/snmppoller/internal/profile"
+	snmplib "github.com/oddly/snmppoller/internal/snmp"
 )
 
 func testDDProfile() *profile.DDProfile {

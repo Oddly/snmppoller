@@ -1,0 +1,10 @@
+name: juniper
+sys_object_ids:
+  - ".1.3.6.1.4.1.2636"
+
+sensors:
+  - name: sysUpTime
+    oid: ".1.3.6.1.2.1.1.3.0"
+    type: scalar
+    category: availability
+    metric: device.uptime

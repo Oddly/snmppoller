@@ -1,4 +1,4 @@
-module github.com/sam/snmppoller
+module github.com/oddly/snmppoller
 
 go 1.25.0
 

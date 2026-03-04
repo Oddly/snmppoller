@@ -12,10 +12,10 @@ import (
 	"github.com/gosnmp/gosnmp"
 	"go.uber.org/zap"
 
-	"github.com/sam/snmppoller/internal/config"
-	"github.com/sam/snmppoller/internal/emit"
-	"github.com/sam/snmppoller/internal/profile"
-	snmplib "github.com/sam/snmppoller/internal/snmp"
+	"github.com/oddly/snmppoller/internal/config"
+	"github.com/oddly/snmppoller/internal/emit"
+	"github.com/oddly/snmppoller/internal/profile"
+	snmplib "github.com/oddly/snmppoller/internal/snmp"
 )
 
 // Well-known OIDs
@@ -583,8 +583,10 @@ func (p *DevicePoller) cacheLabels(indices map[string]bool) error {
 }
 
 func (p *DevicePoller) cacheDeviceInfo() {
+	savedProfileName := p.deviceInfo.ProfileName
 	p.deviceInfo = emit.DeviceInfo{
-		IP: p.client.Target(),
+		IP:          p.client.Target(),
+		ProfileName: savedProfileName,
 	}
 
 	pkt, err := p.client.Get([]string{OIDSysName, OIDSysLocation, OIDSysObjectID})

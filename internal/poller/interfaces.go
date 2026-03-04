@@ -6,7 +6,7 @@ import (
 
 	"github.com/gosnmp/gosnmp"
 
-	"github.com/sam/snmppoller/internal/emit"
+	"github.com/oddly/snmppoller/internal/emit"
 )
 
 // SNMPClient abstracts the SNMP operations needed by DevicePoller.

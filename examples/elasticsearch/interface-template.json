@@ -32,7 +32,10 @@
         "interface.errors.receive.rate": { "type": "float", "time_series_metric": "gauge" },
         "interface.errors.transmit.rate": { "type": "float", "time_series_metric": "gauge" },
         "interface.discards.receive.rate": { "type": "float", "time_series_metric": "gauge" },
-        "interface.discards.transmit.rate": { "type": "float", "time_series_metric": "gauge" }
+        "interface.discards.transmit.rate": { "type": "float", "time_series_metric": "gauge" },
+        "data_stream.dataset": { "type": "keyword" },
+        "data_stream.namespace": { "type": "keyword" },
+        "data_stream.type": { "type": "keyword" }
       }
     }
   }

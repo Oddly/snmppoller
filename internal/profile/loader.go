@@ -109,6 +109,11 @@ func (s *DDProfileStore) resolve(filename string, visiting map[string]bool) (*DD
 		merged.Device = p.Device
 	}
 
+	// Deduplicate table metrics that share the same (MIB, table OID).
+	// This happens when multiple parent profiles walk the same table with
+	// different symbol names (e.g. hrStorageSize vs memory.total for the same OID).
+	merged.Metrics = deduplicateTableMetrics(merged.Metrics)
+
 	delete(visiting, filename)
 	s.resolved[filename] = merged
 	return merged, nil
@@ -152,6 +157,60 @@ func mergeMetadataResource(parent, child *DDMetadataResource) *DDMetadataResourc
 	maps.Copy(merged.Fields, parent.Fields)
 	maps.Copy(merged.Fields, child.Fields)
 	return merged
+}
+
+// deduplicateTableMetrics merges DDMetricConfigs that walk the same table
+// (matching MIB + table OID). Symbols are deduped by OID (first name wins),
+// metric_tags are deduped by tag name (first definition wins). Scalars are
+// left untouched.
+func deduplicateTableMetrics(metrics []DDMetricConfig) []DDMetricConfig {
+	type tableKey struct{ MIB, TableOID string }
+
+	// Track first-seen order and group table metrics.
+	seen := map[tableKey]int{} // key → index in result
+	var result []DDMetricConfig
+
+	for _, mc := range metrics {
+		if mc.Table == nil {
+			result = append(result, mc)
+			continue
+		}
+
+		key := tableKey{mc.MIB, mc.Table.OID}
+		if idx, ok := seen[key]; ok {
+			// Merge into existing entry.
+			dst := &result[idx]
+
+			// Deduplicate symbols by OID.
+			existingOIDs := map[string]bool{}
+			for _, s := range dst.Symbols {
+				existingOIDs[s.OID] = true
+			}
+			for _, s := range mc.Symbols {
+				if !existingOIDs[s.OID] {
+					dst.Symbols = append(dst.Symbols, s)
+					existingOIDs[s.OID] = true
+				}
+			}
+
+			// Deduplicate metric_tags by tag name.
+			existingTags := map[string]bool{}
+			for _, t := range dst.MetricTags {
+				existingTags[t.Tag] = true
+			}
+			for _, t := range mc.MetricTags {
+				if !existingTags[t.Tag] {
+					dst.MetricTags = append(dst.MetricTags, t)
+					existingTags[t.Tag] = true
+				}
+			}
+		} else {
+			seen[key] = len(result)
+			result = append(result, mc)
+		}
+	}
+
+	return result
 }
 
 // Profiles returns all resolved profiles that have at least one sysObjectID.
