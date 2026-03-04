@@ -2,17 +2,26 @@ otlp:
   endpoint: "localhost:4317"
   insecure: true
 
+# Zero-config: just point at a network and go.
+# No profiles_dir needed — built-in defaults handle standard MIBs.
 discovery:
-  devices:
-    - endpoint: "udp://localhost:1161"
-      community: "cisco-switch"
-      version: "v2c"
+  networks:
+    - cidr: "10.0.0.0/24"
+      community: "public"
+      version: "2c"
+
+  # Or list devices explicitly:
+  # devices:
+  #   - endpoint: "10.0.0.1:161"
+  #     community: "public"
+  #     version: "2c"
 
 collection_interval: 60s
 timeout: 10s
 retries: 2
 
-profiles_dir: "profiles"
+# Optional: load vendor-specific profiles for extra sensors
+# profiles_dir: "profiles"
 
 counters:
   compute_rate: true

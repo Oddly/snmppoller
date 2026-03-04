@@ -116,26 +116,44 @@ func (e *Emitter) EmitDeviceMetrics(ctx context.Context, device DeviceInfo, metr
 	return e.export(ctx, md)
 }
 
+// maxMetricsPerBatch limits the number of metrics per gRPC message to stay
+// under the default 4 MB limit.
+const maxMetricsPerBatch = 1000
+
 // EmitGenericMetrics sends metrics to an arbitrary data stream (e.g. snmp.interface, snmp.sensor).
+// Large metric sets are automatically chunked into batches to avoid exceeding gRPC message size limits.
 func (e *Emitter) EmitGenericMetrics(ctx context.Context, device DeviceInfo, dataset string, metrics []GenericMetric, pollTime time.Time) error {
 	if len(metrics) == 0 {
 		return nil
 	}
 
-	md := pmetric.NewMetrics()
-	rm := md.ResourceMetrics().AppendEmpty()
-	setResourceAttrs(rm.Resource(), device, dataset)
-
-	sm := rm.ScopeMetrics().AppendEmpty()
-	sm.Scope().SetName("snmppoller")
-	sm.Scope().Attributes().PutStr("elastic.mapping.mode", "ecs")
 	ts := pcommon.NewTimestampFromTime(pollTime)
 
-	for _, gm := range metrics {
-		addGenericMetric(sm, "snmp."+gm.Name, gm, ts)
+	for start := 0; start < len(metrics); start += maxMetricsPerBatch {
+		end := start + maxMetricsPerBatch
+		if end > len(metrics) {
+			end = len(metrics)
+		}
+		batch := metrics[start:end]
+
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		setResourceAttrs(rm.Resource(), device, dataset)
+
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("snmppoller")
+		sm.Scope().Attributes().PutStr("elastic.mapping.mode", "ecs")
+
+		for _, gm := range batch {
+			addGenericMetric(sm, "snmp."+gm.Name, gm, ts)
+		}
+
+		if err := e.export(ctx, md); err != nil {
+			return err
+		}
 	}
 
-	return e.export(ctx, md)
+	return nil
 }
 
 func addGenericMetric(sm pmetric.ScopeMetrics, name string, gm GenericMetric, ts pcommon.Timestamp) {

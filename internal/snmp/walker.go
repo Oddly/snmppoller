@@ -2,9 +2,14 @@ package snmp
 
 import "github.com/gosnmp/gosnmp"
 
+// ColumnWalker is satisfied by anything that can walk a single SNMP column.
+type ColumnWalker interface {
+	WalkColumn(columnOID string) (map[string]gosnmp.SnmpPDU, error)
+}
+
 // WalkTable walks multiple column OIDs and returns a table indexed by row index.
 // Returns: index → (columnOID → PDU)
-func WalkTable(client *Client, columnOIDs []string) (map[string]map[string]gosnmp.SnmpPDU, error) {
+func WalkTable(client ColumnWalker, columnOIDs []string) (map[string]map[string]gosnmp.SnmpPDU, error) {
 	table := make(map[string]map[string]gosnmp.SnmpPDU)
 
 	for _, col := range columnOIDs {

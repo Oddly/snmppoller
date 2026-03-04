@@ -133,7 +133,7 @@ func Load(path string) (*Config, error) {
 		CollectionInterval: 60 * time.Second,
 		Timeout:            10 * time.Second,
 		Retries:            2,
-		ProfilesDir:        "profiles",
+		ProfilesDir:        "",
 		Counters: CountersConfig{
 			ComputeRate:        true,
 			RateUnit:           "per_second",
