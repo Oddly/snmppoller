@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gosnmp/gosnmp"
 	"go.uber.org/zap"
 
 	"github.com/sam/snmppoller/internal/profile"
@@ -230,8 +231,9 @@ func TestMetricResolver_TableWithTags(t *testing.T) {
 	if eth0InOctets.Tags["interface_alias"] != "Uplink" {
 		t.Errorf("expected tag interface_alias=Uplink, got %s", eth0InOctets.Tags["interface_alias"])
 	}
-	if eth0InOctets.Tags["interface_index"] != "1" {
-		t.Errorf("expected tag interface_index=1, got %s", eth0InOctets.Tags["interface_index"])
+	// interface_index is suppressed because its value ("1") equals the row index.
+	if _, has := eth0InOctets.Tags["interface_index"]; has {
+		t.Errorf("expected interface_index tag to be suppressed (equals row index), but got %s", eth0InOctets.Tags["interface_index"])
 	}
 
 	if eth0InOctets.DataStream != "snmp.interface" {
@@ -363,5 +365,70 @@ func TestMetricResolver_ScaleFactor(t *testing.T) {
 	// 42 * 0.01 = 0.42
 	if math.Abs(results[0].Value-0.42) > 0.001 {
 		t.Errorf("expected 0.42, got %f", results[0].Value)
+	}
+}
+
+func TestFormatPDUValue_MACAddress(t *testing.T) {
+	pdu := gosnmp.SnmpPDU{
+		Value: []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff},
+	}
+	got := formatPDUValue(pdu, "mac_address")
+	want := "aa:bb:cc:dd:ee:ff"
+	if got != want {
+		t.Errorf("formatPDUValue(mac_address) = %q, want %q", got, want)
+	}
+}
+
+func TestFormatPDUValue_MACAddress_WrongLength(t *testing.T) {
+	pdu := gosnmp.SnmpPDU{
+		Value: []byte{0xaa, 0xbb, 0xcc},
+	}
+	got := formatPDUValue(pdu, "mac_address")
+	// Should fall through to pduToString
+	if got == "" {
+		t.Error("expected non-empty fallback string")
+	}
+}
+
+func TestFormatPDUValue_IPv4(t *testing.T) {
+	pdu := gosnmp.SnmpPDU{
+		Value: []byte{10, 0, 0, 1},
+	}
+	got := formatPDUValue(pdu, "ip_address")
+	want := "10.0.0.1"
+	if got != want {
+		t.Errorf("formatPDUValue(ip_address, v4) = %q, want %q", got, want)
+	}
+}
+
+func TestFormatPDUValue_IPv6(t *testing.T) {
+	pdu := gosnmp.SnmpPDU{
+		Value: []byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+	}
+	got := formatPDUValue(pdu, "ip_address")
+	want := "fe80::1"
+	if got != want {
+		t.Errorf("formatPDUValue(ip_address, v6) = %q, want %q", got, want)
+	}
+}
+
+func TestFormatPDUValue_UnknownFormat(t *testing.T) {
+	pdu := gosnmp.SnmpPDU{
+		Value: "hello",
+	}
+	got := formatPDUValue(pdu, "unknown_format")
+	if got != "hello" {
+		t.Errorf("formatPDUValue(unknown) = %q, want %q", got, "hello")
+	}
+}
+
+func TestFormatPDUValue_NoFormat(t *testing.T) {
+	pdu := gosnmp.SnmpPDU{
+		Value: []byte{0xaa, 0xbb},
+	}
+	// Empty format means default pduToString
+	got := formatPDUValue(pdu, "")
+	if got == "" {
+		t.Error("expected non-empty fallback string")
 	}
 }

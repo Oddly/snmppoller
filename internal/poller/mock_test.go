@@ -58,6 +58,19 @@ func (m *MockSNMPClient) Target() string { return m.target }
 func (m *MockSNMPClient) Connect() error { return nil }
 func (m *MockSNMPClient) Close() error   { return nil }
 
+// failableMockClient wraps MockSNMPClient with the ability to force Get() failures.
+type failableMockClient struct {
+	*MockSNMPClient
+	failGet bool
+}
+
+func (f *failableMockClient) Get(oids []string) (*gosnmp.SnmpPacket, error) {
+	if f.failGet {
+		return nil, fmt.Errorf("simulated SNMP timeout")
+	}
+	return f.MockSNMPClient.Get(oids)
+}
+
 // InterfaceEmitCall captures a single call to EmitInterfaceMetrics.
 type InterfaceEmitCall struct {
 	Device     emit.DeviceInfo

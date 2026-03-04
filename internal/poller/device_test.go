@@ -707,3 +707,120 @@ func assertRate(t *testing.T, name string, got *float64, want float64) {
 		t.Errorf("%s: expected %f, got %f", name, want, *got)
 	}
 }
+
+func TestDoPoll_AvailabilityTracking(t *testing.T) {
+	// Use a mock client that can be made to fail
+	snap := loadSnap(t, "cisco-switch.snmprec")
+	client := &failableMockClient{
+		MockSNMPClient: NewMockSNMPClient("10.0.0.1", snap),
+	}
+
+	emitter := &RecordingEmitter{}
+	cfg := &config.Config{
+		CollectionInterval: 60 * time.Second,
+		Counters:           config.CountersConfig{SuppressFirstValue: true},
+		SNMP: config.SNMPConfig{
+			Availability: config.AvailabilityConfig{
+				UnreachableThreshold: 2,
+				UnreachableInterval:  5 * time.Minute,
+				ProbeTimeout:         3 * time.Second,
+			},
+		},
+	}
+	logger := zap.NewNop()
+	dp := NewDevicePoller(client, nil, emitter, cfg, logger)
+
+	ctx := context.Background()
+	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// First successful poll
+	dp.doPoll(ctx, t0)
+	if dp.deviceState == "unreachable" {
+		t.Error("device should be reachable after successful poll")
+	}
+
+	// Make client fail
+	client.failGet = true
+
+	// Two consecutive failures should mark unreachable
+	dp.doPoll(ctx, t0.Add(1*time.Minute))
+	if dp.deviceState == "unreachable" {
+		t.Error("device should not be unreachable after 1 failure (threshold=2)")
+	}
+	dp.doPoll(ctx, t0.Add(2*time.Minute))
+	if dp.deviceState != "unreachable" {
+		t.Error("device should be unreachable after 2 consecutive failures")
+	}
+
+	// Polling too soon should be skipped (within unreachable interval)
+	emitter.Reset()
+	dp.doPoll(ctx, t0.Add(3*time.Minute))
+	if len(emitter.InterfaceCalls) > 0 {
+		t.Error("should not have polled within unreachable interval")
+	}
+
+	// After unreachable interval, probe should happen
+	client.failGet = false // device recovers
+	dp.doPoll(ctx, t0.Add(8*time.Minute))
+	if dp.deviceState != "reachable" {
+		t.Errorf("device should be reachable after successful probe, got %q", dp.deviceState)
+	}
+	if dp.consecutiveFailures != 0 {
+		t.Errorf("consecutiveFailures should be 0, got %d", dp.consecutiveFailures)
+	}
+}
+
+func TestSetDDProfile_SetsProfileName(t *testing.T) {
+	snap := loadSnap(t, "cisco-switch.snmprec")
+	client := NewMockSNMPClient("10.0.0.1", snap)
+	dp, _ := newTestPoller(client, nil)
+
+	ddprof := &profile.DDProfile{
+		Filename: "juniper-junos.yaml",
+		Device:   profile.DDDeviceInfo{Vendor: "juniper"},
+	}
+	dp.SetDDProfile(ddprof)
+
+	if dp.deviceInfo.ProfileName != "juniper-junos" {
+		t.Errorf("expected profile name 'juniper-junos', got %q", dp.deviceInfo.ProfileName)
+	}
+	if dp.deviceInfo.Vendor != "juniper" {
+		t.Errorf("expected vendor 'juniper', got %q", dp.deviceInfo.Vendor)
+	}
+}
+
+func TestSetDDProfile_SkipsLegacySensors(t *testing.T) {
+	snap := loadSnap(t, "cisco-switch.snmprec")
+	client := NewMockSNMPClient("10.0.0.1", snap)
+
+	emitter := &RecordingEmitter{}
+	cfg := &config.Config{
+		CollectionInterval: 60 * time.Second,
+		Counters:           config.CountersConfig{SuppressFirstValue: true},
+	}
+	logger := zap.NewNop()
+	// Create with a legacy profile that has sensors
+	dp := NewDevicePoller(client, defaultsProfile(), emitter, cfg, logger)
+
+	// Attach a DD profile — should suppress legacy sensor polling
+	ddprof := &profile.DDProfile{
+		Filename: "test.yaml",
+		Metrics: []profile.DDMetricConfig{
+			{
+				MIB:    "TCP-MIB",
+				Symbol: &profile.DDSymbol{OID: "1.3.6.1.2.1.1.3.0", Name: "sysUpTime"},
+			},
+		},
+	}
+	dp.SetDDProfile(ddprof)
+
+	ctx := context.Background()
+	if err := dp.Poll(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy sensors should NOT be emitted when DD resolver is active
+	if len(emitter.SensorCalls) > 0 {
+		t.Errorf("expected 0 sensor calls with DD resolver active, got %d", len(emitter.SensorCalls))
+	}
+}
