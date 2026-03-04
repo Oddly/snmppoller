@@ -302,6 +302,202 @@ func TestPoll_SensorEmission(t *testing.T) {
 	}
 }
 
+func TestPoll_DDProfileInterfaceConversion(t *testing.T) {
+	snap1 := loadSnap(t, "cisco-switch.snmprec")
+	snap2 := loadSnap(t, "cisco-switch-poll2.snmprec")
+
+	client := NewMockSNMPClient("10.0.0.1", snap1)
+
+	// Create a DD profile that matches _generic-if.yaml structure
+	ddprof := &profile.DDProfile{
+		Filename: "test-dd.yaml",
+		Device:   profile.DDDeviceInfo{Vendor: "test-dd-vendor"},
+		Metrics: []profile.DDMetricConfig{
+			{
+				// Table: counter rates
+				MIB:        "IF-MIB",
+				MetricType: "monotonic_count_and_rate",
+				Table:      &profile.DDTableRef{OID: "1.3.6.1.2.1.31.1.1", Name: "ifXTable"},
+				Symbols: []profile.DDSymbol{
+					{OID: "1.3.6.1.2.1.31.1.1.1.6", Name: "ifHCInOctets"},
+					{OID: "1.3.6.1.2.1.31.1.1.1.10", Name: "ifHCOutOctets"},
+				},
+				MetricTags: []profile.DDMetricTag{
+					{Symbol: &profile.DDSymbol{OID: "1.3.6.1.2.1.31.1.1.1.1", Name: "ifName"}, Tag: "interface"},
+					{Symbol: &profile.DDSymbol{OID: "1.3.6.1.2.1.31.1.1.1.18", Name: "ifAlias"}, Tag: "interface_alias"},
+					{Index: 1, Tag: "interface_index"},
+				},
+			},
+			{
+				// Table: status gauges
+				MIB:   "IF-MIB",
+				Table: &profile.DDTableRef{OID: "1.3.6.1.2.1.2.2", Name: "ifTable"},
+				Symbols: []profile.DDSymbol{
+					{OID: "1.3.6.1.2.1.2.2.1.7", Name: "ifAdminStatus"},
+					{OID: "1.3.6.1.2.1.2.2.1.8", Name: "ifOperStatus"},
+				},
+				MetricTags: []profile.DDMetricTag{
+					{Symbol: &profile.DDSymbol{OID: "1.3.6.1.2.1.31.1.1.1.1", Name: "ifName"}, Tag: "interface"},
+				},
+			},
+			{
+				// Table: ifHighSpeed
+				MIB:   "IF-MIB",
+				Table: &profile.DDTableRef{OID: "1.3.6.1.2.1.31.1.1", Name: "ifXTable"},
+				Symbols: []profile.DDSymbol{
+					{OID: "1.3.6.1.2.1.31.1.1.1.15", Name: "ifHighSpeed"},
+				},
+				MetricTags: []profile.DDMetricTag{
+					{Symbol: &profile.DDSymbol{OID: "1.3.6.1.2.1.31.1.1.1.1", Name: "ifName"}, Tag: "interface"},
+				},
+			},
+			{
+				// Scalar gauge (should go to snmp.device)
+				MIB:    "TCP-MIB",
+				Symbol: &profile.DDSymbol{OID: "1.3.6.1.2.1.1.3.0", Name: "sysUpTime"},
+			},
+		},
+	}
+
+	emitter := &RecordingEmitter{}
+	cfg := &config.Config{
+		CollectionInterval: 60 * time.Second,
+		Counters: config.CountersConfig{
+			ComputeRate:        true,
+			SuppressFirstValue: true,
+		},
+		InterfaceFilter: config.InterfaceFilter{
+			ExcludeOperDown: false,
+		},
+	}
+	logger := zap.NewNop()
+	dp := NewDevicePoller(client, nil, emitter, cfg, logger)
+	dp.SetDDProfile(ddprof)
+
+	ctx := context.Background()
+	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(60 * time.Second)
+
+	// First poll — seeds rate calculator, interface metrics should have nil rates
+	if err := dp.Poll(ctx, t0); err != nil {
+		t.Fatalf("first poll: %v", err)
+	}
+
+	if len(emitter.InterfaceCalls) != 1 {
+		t.Fatalf("expected 1 interface emit call, got %d", len(emitter.InterfaceCalls))
+	}
+
+	// Should have 4 interfaces (Loopback0 included since no type filter)
+	call := emitter.InterfaceCalls[0]
+	if len(call.Interfaces) < 3 {
+		t.Errorf("expected at least 3 interfaces, got %d", len(call.Interfaces))
+	}
+
+	// All rates should be nil on first poll
+	for _, iface := range call.Interfaces {
+		if iface.BytesRxRate != nil {
+			t.Errorf("interface %s: expected nil BytesRxRate on first poll", iface.Name)
+		}
+	}
+
+	// Device metrics (sysUpTime scalar) should be emitted via EmitDeviceMetrics
+	if len(emitter.DeviceCalls) != 1 {
+		t.Fatalf("expected 1 device metric call, got %d", len(emitter.DeviceCalls))
+	}
+
+	// Second poll — should produce rates
+	client.LoadSnapshot(snap2)
+	emitter.Reset()
+
+	if err := dp.Poll(ctx, t1); err != nil {
+		t.Fatalf("second poll: %v", err)
+	}
+
+	if len(emitter.InterfaceCalls) != 1 {
+		t.Fatalf("expected 1 interface emit call, got %d", len(emitter.InterfaceCalls))
+	}
+
+	// Find GigabitEthernet1/0/1 — should have rates
+	gi1, err := emitter.findInterface("GigabitEthernet1/0/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// poll2 has: ifHCInOctets went from 1234567890123 to 1234568490123 (+600000 in 60s = 10000/s)
+	assertRate(t, "BytesRxRate", gi1.BytesRxRate, 10000)
+	assertRate(t, "BytesTxRate", gi1.BytesTxRate, 5000)
+
+	// Should have status from resolved metrics
+	if gi1.OperStatus != 1 {
+		t.Errorf("expected OperStatus 1, got %d", gi1.OperStatus)
+	}
+	if gi1.AdminStatus != 1 {
+		t.Errorf("expected AdminStatus 1, got %d", gi1.AdminStatus)
+	}
+
+	// Alias from tag resolution
+	if gi1.Alias != "Uplink to core" {
+		t.Errorf("expected alias 'Uplink to core', got %q", gi1.Alias)
+	}
+}
+
+func TestPoll_DDProfileInterfaceFiltering(t *testing.T) {
+	snap := loadSnap(t, "cisco-switch.snmprec")
+	client := NewMockSNMPClient("10.0.0.1", snap)
+
+	ddprof := &profile.DDProfile{
+		Metrics: []profile.DDMetricConfig{
+			{
+				MIB:   "IF-MIB",
+				Table: &profile.DDTableRef{OID: "1.3.6.1.2.1.2.2", Name: "ifTable"},
+				Symbols: []profile.DDSymbol{
+					{OID: "1.3.6.1.2.1.2.2.1.8", Name: "ifOperStatus"},
+				},
+				MetricTags: []profile.DDMetricTag{
+					{Symbol: &profile.DDSymbol{OID: "1.3.6.1.2.1.31.1.1.1.1", Name: "ifName"}, Tag: "interface"},
+				},
+			},
+		},
+	}
+
+	emitter := &RecordingEmitter{}
+	cfg := &config.Config{
+		CollectionInterval: 60 * time.Second,
+		Counters:           config.CountersConfig{SuppressFirstValue: true},
+		InterfaceFilter: config.InterfaceFilter{
+			ExcludeOperDown:   true,
+			ExcludeNamesRegex: []string{"^Loopback"},
+		},
+	}
+	logger := zap.NewNop()
+	dp := NewDevicePoller(client, nil, emitter, cfg, logger)
+	dp.SetDDProfile(ddprof)
+
+	if err := dp.Poll(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	names := make(map[string]bool)
+	for _, iface := range emitter.InterfaceCalls[0].Interfaces {
+		names[iface.Name] = true
+	}
+
+	// GigabitEthernet1/0/3 has oper_status=2 → excluded
+	if names["GigabitEthernet1/0/3"] {
+		t.Error("GigabitEthernet1/0/3 should be excluded (oper down)")
+	}
+
+	// Loopback0 should be excluded by name regex
+	if names["Loopback0"] {
+		t.Error("Loopback0 should be excluded by name regex")
+	}
+
+	// GigabitEthernet1/0/1 should be present
+	if !names["GigabitEthernet1/0/1"] {
+		t.Error("GigabitEthernet1/0/1 should be present")
+	}
+}
+
 func assertRate(t *testing.T, name string, got *float64, want float64) {
 	t.Helper()
 	if got == nil {

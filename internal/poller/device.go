@@ -139,35 +139,78 @@ func (p *DevicePoller) Poll(ctx context.Context, now time.Time) error {
 		return fmt.Errorf("getting sysUpTime: %w", err)
 	}
 
-	// 2. Walk ifOperStatus and ifAdminStatus
+	// Cache device info on first poll
+	if p.deviceInfo.IP == "" {
+		p.cacheDeviceInfo()
+	}
+
+	var ifaceCount, sensorCount, resolvedCount int
+
+	if p.resolver != nil {
+		// Profile-driven path: resolver walks all metrics from the DD profile.
+		// Interface metrics are converted to InterfaceMetrics for backward compat.
+		resolved, err := p.resolver.Resolve(ctx, sysUpTime, pollTime)
+		if err != nil {
+			p.logger.Error("resolving profile metrics", zap.Error(err))
+		} else {
+			resolvedCount = len(resolved)
+			ifaceCount = p.emitResolvedWithInterfaces(ctx, resolved, pollTime)
+		}
+	} else {
+		// Legacy hardcoded path
+		ifaceCount, err = p.pollLegacyInterfaces(ctx, sysUpTime, pollTime)
+		if err != nil {
+			p.logger.Error("legacy interface poll", zap.Error(err))
+		}
+	}
+
+	// Walk sensors from legacy profile (always, if profile exists)
+	sensorMetrics, err := p.pollSensors(sysUpTime, pollTime)
+	if err != nil {
+		p.logger.Error("polling sensors", zap.Error(err))
+	}
+	sensorCount = len(sensorMetrics)
+
+	if sensorCount > 0 {
+		if err := p.emitter.EmitSensorMetrics(ctx, p.deviceInfo, sensorMetrics, pollTime); err != nil {
+			p.logger.Error("emitting sensor metrics", zap.Error(err))
+		}
+	}
+
+	p.logger.Info("poll complete",
+		zap.Int("interfaces", ifaceCount),
+		zap.Int("sensors", sensorCount),
+		zap.Int("resolved", resolvedCount),
+		zap.Duration("duration", time.Since(pollTime)),
+	)
+
+	return nil
+}
+
+// pollLegacyInterfaces implements the original hardcoded interface polling path.
+func (p *DevicePoller) pollLegacyInterfaces(ctx context.Context, sysUpTime uint32, pollTime time.Time) (int, error) {
 	operStatus, err := p.client.WalkColumn(OIDIfOperStatus)
 	if err != nil {
-		return fmt.Errorf("walking ifOperStatus: %w", err)
+		return 0, fmt.Errorf("walking ifOperStatus: %w", err)
 	}
 	adminStatus, err := p.client.WalkColumn(OIDIfAdminStatus)
 	if err != nil {
-		return fmt.Errorf("walking ifAdminStatus: %w", err)
+		return 0, fmt.Errorf("walking ifAdminStatus: %w", err)
 	}
 
-	// 3. Get the set of interface indices, apply filters
 	indices := make(map[string]bool)
 	for idx := range operStatus {
 		indices[idx] = true
 	}
 
-	// 4. Cache labels on first poll
 	if p.ifLabels == nil {
 		if err := p.cacheLabels(indices); err != nil {
-			return fmt.Errorf("caching interface labels: %w", err)
+			return 0, fmt.Errorf("caching interface labels: %w", err)
 		}
-		// Also cache device info from system scalars
-		p.cacheDeviceInfo()
 	}
 
-	// 5. Filter interfaces
 	filtered := p.filterInterfaces(indices, operStatus)
 
-	// 6. Walk counter columns for active interfaces
 	counterOIDs := []string{
 		OIDIfHCInOctets, OIDIfHCOutOctets,
 		OIDIfHCInUcastPkts, OIDIfHCOutUcastPkts,
@@ -176,17 +219,15 @@ func (p *DevicePoller) Poll(ctx context.Context, now time.Time) error {
 	}
 	counters, err := snmplib.WalkTable(p.client, counterOIDs)
 	if err != nil {
-		return fmt.Errorf("walking counter columns: %w", err)
+		return 0, fmt.Errorf("walking counter columns: %w", err)
 	}
 
-	// Walk ifCounterDiscontinuityTime
 	discontTimes, err := p.client.WalkColumn(OIDIfCounterDiscontinuityTime)
 	if err != nil {
 		p.logger.Warn("could not walk ifCounterDiscontinuityTime, ignoring", zap.Error(err))
 		discontTimes = make(map[string]gosnmp.SnmpPDU)
 	}
 
-	// 7. Build interface metrics
 	var ifaceMetrics []emit.InterfaceMetrics
 	for _, idx := range filtered {
 		labels := p.ifLabels[idx]
@@ -208,9 +249,7 @@ func (p *DevicePoller) Poll(ctx context.Context, now time.Time) error {
 			AdminStatus: admin,
 		}
 
-		// Compute rates for each counter
 		if row, ok := counters[idx]; ok {
-			// Max rate: ifHighSpeed (Mbps) → bytes/sec × 1.1 headroom
 			maxRate := float64(labels.Speed) * 1e6 / 8 * 1.1
 
 			im.BytesRxRate = p.computeCounterRate(OIDIfHCInOctets, idx, row, pollTime, sysUpTime, discontTime, maxRate)
@@ -226,73 +265,157 @@ func (p *DevicePoller) Poll(ctx context.Context, now time.Time) error {
 		ifaceMetrics = append(ifaceMetrics, im)
 	}
 
-	// 8. Emit interface metrics
 	if err := p.emitter.EmitInterfaceMetrics(ctx, p.deviceInfo, ifaceMetrics, pollTime); err != nil {
 		p.logger.Error("emitting interface metrics", zap.Error(err))
 	}
 
-	// 9. Walk sensors from profile
-	sensorMetrics, err := p.pollSensors(sysUpTime, pollTime)
-	if err != nil {
-		p.logger.Error("polling sensors", zap.Error(err))
-	}
-
-	// 10. Emit sensor metrics
-	if len(sensorMetrics) > 0 {
-		if err := p.emitter.EmitSensorMetrics(ctx, p.deviceInfo, sensorMetrics, pollTime); err != nil {
-			p.logger.Error("emitting sensor metrics", zap.Error(err))
-		}
-	}
-
-	// 11. Profile-driven metrics (Datadog profiles)
-	var resolvedCount int
-	if p.resolver != nil {
-		resolved, err := p.resolver.Resolve(ctx, sysUpTime, pollTime)
-		if err != nil {
-			p.logger.Error("resolving profile metrics", zap.Error(err))
-		} else {
-			resolvedCount = len(resolved)
-			p.emitResolved(ctx, resolved, pollTime)
-		}
-	}
-
-	p.logger.Info("poll complete",
-		zap.Int("interfaces", len(ifaceMetrics)),
-		zap.Int("sensors", len(sensorMetrics)),
-		zap.Int("resolved", resolvedCount),
-		zap.Duration("duration", time.Since(pollTime)),
-	)
-
-	return nil
+	return len(ifaceMetrics), nil
 }
 
-// emitResolved groups resolved metrics by data stream and emits them.
-func (p *DevicePoller) emitResolved(ctx context.Context, metrics []ResolvedMetric, pollTime time.Time) {
-	byStream := make(map[string][]emit.GenericMetric)
+// ifMIBRateMapping maps Datadog IF-MIB metric names to InterfaceMetrics rate fields.
+// Only metrics with a rate value are mapped here.
+var ifMIBRateMapping = map[string]string{
+	"ifHCInOctets":    "BytesRxRate",
+	"ifHCOutOctets":   "BytesTxRate",
+	"ifHCInUcastPkts": "PacketsRxRate",
+	"ifHCOutUcastPkts": "PacketsTxRate",
+	"ifInErrors":      "ErrorsRxRate",
+	"ifOutErrors":     "ErrorsTxRate",
+	"ifInDiscards":    "DiscardsRxRate",
+	"ifOutDiscards":   "DiscardsTxRate",
+}
+
+// resolvedIfRow groups resolved metrics for a single interface index.
+type resolvedIfRow struct {
+	name        string
+	alias       string
+	operStatus  float64
+	adminStatus float64
+	speed       float64
+	rates       map[string]*float64 // field name → rate value
+}
+
+// emitResolvedWithInterfaces splits resolved metrics: snmp.interface metrics are
+// converted to InterfaceMetrics for backward-compat emission, everything else goes
+// through the generic emit path. Returns the number of interfaces emitted.
+func (p *DevicePoller) emitResolvedWithInterfaces(ctx context.Context, metrics []ResolvedMetric, pollTime time.Time) int {
+	// Partition metrics by data stream
+	ifaceRows := make(map[string]*resolvedIfRow) // index → row
+	var deviceMetrics []emit.GenericMetric
+	var otherByStream = make(map[string][]emit.GenericMetric)
+
 	for _, rm := range metrics {
-		gm := emit.GenericMetric{
-			Name:      rm.Name,
-			Value:     rm.Value,
-			RateValue: rm.RateValue,
-			Type:      rm.Type,
-			Tags:      rm.Tags,
-			Index:     rm.Index,
+		if rm.DataStream == "snmp.interface" {
+			row := ifaceRows[rm.Index]
+			if row == nil {
+				row = &resolvedIfRow{
+					name:  rm.Tags["interface"],
+					alias: rm.Tags["interface_alias"],
+					rates: make(map[string]*float64),
+				}
+				ifaceRows[rm.Index] = row
+			}
+
+			// Map known IF-MIB metrics
+			switch rm.Name {
+			case "ifOperStatus":
+				row.operStatus = rm.Value
+			case "ifAdminStatus":
+				row.adminStatus = rm.Value
+			case "ifHighSpeed":
+				row.speed = rm.Value
+			default:
+				if field, ok := ifMIBRateMapping[rm.Name]; ok {
+					row.rates[field] = rm.RateValue
+				}
+			}
+		} else if rm.DataStream == "snmp.device" {
+			deviceMetrics = append(deviceMetrics, toGenericMetric(rm))
+		} else {
+			otherByStream[rm.DataStream] = append(otherByStream[rm.DataStream], toGenericMetric(rm))
 		}
-		byStream[rm.DataStream] = append(byStream[rm.DataStream], gm)
 	}
 
-	for stream, gms := range byStream {
-		var err error
-		if stream == "snmp.device" {
-			err = p.emitter.EmitDeviceMetrics(ctx, p.deviceInfo, gms, pollTime)
-		} else {
-			err = p.emitter.EmitGenericMetrics(ctx, p.deviceInfo, stream, gms, pollTime)
+	// Convert interface rows to InterfaceMetrics, applying filters
+	var ifaceMetrics []emit.InterfaceMetrics
+	for _, row := range ifaceRows {
+		if row.name == "" {
+			continue
 		}
-		if err != nil {
+
+		// Apply interface filtering
+		if p.shouldFilterInterface(row) {
+			continue
+		}
+
+		im := emit.InterfaceMetrics{
+			Name:           row.name,
+			Alias:          row.alias,
+			Speed:          int64(row.speed),
+			OperStatus:     int64(row.operStatus),
+			AdminStatus:    int64(row.adminStatus),
+			BytesRxRate:    row.rates["BytesRxRate"],
+			BytesTxRate:    row.rates["BytesTxRate"],
+			PacketsRxRate:  row.rates["PacketsRxRate"],
+			PacketsTxRate:  row.rates["PacketsTxRate"],
+			ErrorsRxRate:   row.rates["ErrorsRxRate"],
+			ErrorsTxRate:   row.rates["ErrorsTxRate"],
+			DiscardsRxRate: row.rates["DiscardsRxRate"],
+			DiscardsTxRate: row.rates["DiscardsTxRate"],
+		}
+		ifaceMetrics = append(ifaceMetrics, im)
+	}
+
+	// Emit interface metrics via the backward-compat path
+	if err := p.emitter.EmitInterfaceMetrics(ctx, p.deviceInfo, ifaceMetrics, pollTime); err != nil {
+		p.logger.Error("emitting interface metrics", zap.Error(err))
+	}
+
+	// Emit device-level metrics
+	if len(deviceMetrics) > 0 {
+		if err := p.emitter.EmitDeviceMetrics(ctx, p.deviceInfo, deviceMetrics, pollTime); err != nil {
+			p.logger.Error("emitting device metrics", zap.Error(err))
+		}
+	}
+
+	// Emit other data streams (snmp.sensor, etc.)
+	for stream, gms := range otherByStream {
+		if err := p.emitter.EmitGenericMetrics(ctx, p.deviceInfo, stream, gms, pollTime); err != nil {
 			p.logger.Error("emitting resolved metrics",
 				zap.String("stream", stream),
 				zap.Error(err))
 		}
+	}
+
+	return len(ifaceMetrics)
+}
+
+// shouldFilterInterface applies interface filter rules to a resolved interface row.
+func (p *DevicePoller) shouldFilterInterface(row *resolvedIfRow) bool {
+	// Filter by oper status
+	if p.config.InterfaceFilter.ExcludeOperDown && int64(row.operStatus) != 1 {
+		return true
+	}
+
+	// Filter by name regex
+	nameRegexes, _ := p.config.InterfaceFilter.CompiledNameRegex()
+	for _, re := range nameRegexes {
+		if re.MatchString(row.name) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func toGenericMetric(rm ResolvedMetric) emit.GenericMetric {
+	return emit.GenericMetric{
+		Name:      rm.Name,
+		Value:     rm.Value,
+		RateValue: rm.RateValue,
+		Type:      rm.Type,
+		Tags:      rm.Tags,
+		Index:     rm.Index,
 	}
 }
 
