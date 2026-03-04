@@ -84,6 +84,78 @@ type SensorMetric struct {
 	Value      float64
 }
 
+// GenericMetric holds a single resolved metric from the Datadog profile engine.
+type GenericMetric struct {
+	Name       string
+	Value      float64
+	RateValue  *float64 // computed rate for counter types
+	Type       string   // gauge, rate, monotonic_count, monotonic_count_and_rate
+	Tags       map[string]string
+	Index      string // row index for table metrics
+}
+
+// EmitDeviceMetrics sends scalar device-level metrics to the snmp.device data stream.
+func (e *Emitter) EmitDeviceMetrics(ctx context.Context, device DeviceInfo, metrics []GenericMetric, pollTime time.Time) error {
+	if len(metrics) == 0 {
+		return nil
+	}
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	setResourceAttrs(rm.Resource(), device, "snmp.device")
+
+	sm := rm.ScopeMetrics().AppendEmpty()
+	sm.Scope().SetName("snmppoller")
+	sm.Scope().Attributes().PutStr("elastic.mapping.mode", "ecs")
+	ts := pcommon.NewTimestampFromTime(pollTime)
+
+	for _, gm := range metrics {
+		addGenericMetric(sm, "snmp."+gm.Name, gm, ts)
+	}
+
+	return e.export(ctx, md)
+}
+
+// EmitGenericMetrics sends metrics to an arbitrary data stream (e.g. snmp.interface, snmp.sensor).
+func (e *Emitter) EmitGenericMetrics(ctx context.Context, device DeviceInfo, dataset string, metrics []GenericMetric, pollTime time.Time) error {
+	if len(metrics) == 0 {
+		return nil
+	}
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	setResourceAttrs(rm.Resource(), device, dataset)
+
+	sm := rm.ScopeMetrics().AppendEmpty()
+	sm.Scope().SetName("snmppoller")
+	sm.Scope().Attributes().PutStr("elastic.mapping.mode", "ecs")
+	ts := pcommon.NewTimestampFromTime(pollTime)
+
+	for _, gm := range metrics {
+		addGenericMetric(sm, "snmp."+gm.Name, gm, ts)
+	}
+
+	return e.export(ctx, md)
+}
+
+func addGenericMetric(sm pmetric.ScopeMetrics, name string, gm GenericMetric, ts pcommon.Timestamp) {
+	attrs := pcommon.NewMap()
+	for k, v := range gm.Tags {
+		attrs.PutStr(k, v)
+	}
+	if gm.Index != "" {
+		attrs.PutStr("index", gm.Index)
+	}
+
+	// For counter types that have a computed rate, emit the rate as a gauge.
+	// Raw counter value is always emitted as a gauge (matching Datadog behavior).
+	addGaugeDP(sm, name, gm.Value, ts, attrs)
+
+	if gm.RateValue != nil {
+		addGaugeDP(sm, name+".rate", *gm.RateValue, ts, attrs)
+	}
+}
+
 // EmitInterfaceMetrics builds a pmetric.Metrics for one device's interface poll and sends it.
 func (e *Emitter) EmitInterfaceMetrics(ctx context.Context, device DeviceInfo, interfaces []InterfaceMetrics, pollTime time.Time) error {
 	if len(interfaces) == 0 {
@@ -99,6 +171,7 @@ func (e *Emitter) EmitInterfaceMetrics(ctx context.Context, device DeviceInfo, i
 
 	sm := rm.ScopeMetrics().AppendEmpty()
 	sm.Scope().SetName("snmppoller")
+	sm.Scope().Attributes().PutStr("elastic.mapping.mode", "ecs")
 	ts := pcommon.NewTimestampFromTime(pollTime)
 
 	for _, iface := range interfaces {
@@ -141,6 +214,7 @@ func (e *Emitter) EmitSensorMetrics(ctx context.Context, device DeviceInfo, sens
 
 	sm := rm.ScopeMetrics().AppendEmpty()
 	sm.Scope().SetName("snmppoller")
+	sm.Scope().Attributes().PutStr("elastic.mapping.mode", "ecs")
 	ts := pcommon.NewTimestampFromTime(pollTime)
 
 	for _, sensor := range sensors {

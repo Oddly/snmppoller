@@ -12,7 +12,7 @@ import (
 	"github.com/sam/snmppoller/internal/config"
 	"github.com/sam/snmppoller/internal/emit"
 	"github.com/sam/snmppoller/internal/profile"
-	"github.com/sam/snmppoller/internal/snmp"
+	snmplib "github.com/sam/snmppoller/internal/snmp"
 )
 
 // Well-known OIDs
@@ -45,10 +45,10 @@ const (
 
 // DevicePoller runs the poll loop for a single device.
 type DevicePoller struct {
-	client  *snmp.Client
+	client  SNMPClient
 	profile *profile.Profile
-	rates   *snmp.RateCalculator
-	emitter *emit.Emitter
+	rates   *snmplib.RateCalculator
+	emitter MetricEmitter
 	config  *config.Config
 	logger  *zap.Logger
 
@@ -57,6 +57,9 @@ type DevicePoller struct {
 
 	// Cached interface labels (refreshed on first poll and periodically)
 	ifLabels map[string]*InterfaceLabels
+
+	// Datadog profile-driven metric resolver (nil when using legacy mode)
+	resolver *MetricResolver
 }
 
 // InterfaceLabels caches the label columns for an interface.
@@ -69,19 +72,36 @@ type InterfaceLabels struct {
 }
 
 func NewDevicePoller(
-	client *snmp.Client,
+	client SNMPClient,
 	prof *profile.Profile,
-	emitter *emit.Emitter,
+	emitter MetricEmitter,
 	cfg *config.Config,
 	logger *zap.Logger,
 ) *DevicePoller {
 	return &DevicePoller{
 		client:  client,
 		profile: prof,
-		rates:   snmp.NewRateCalculator(cfg.Counters.SuppressFirstValue, logger),
+		rates:   snmplib.NewRateCalculator(cfg.Counters.SuppressFirstValue, logger),
 		emitter: emitter,
 		config:  cfg,
 		logger:  logger.With(zap.String("device", client.Target())),
+	}
+}
+
+// SetDDProfile enables profile-driven metric collection using a Datadog profile.
+// Must be called before Run/Poll. When set, the resolver runs after the legacy
+// interface/sensor path and emits additional metrics.
+func (p *DevicePoller) SetDDProfile(ddprof *profile.DDProfile) {
+	p.resolver = NewMetricResolver(p.client, ddprof, p.rates, p.logger)
+
+	// Populate device info from profile metadata
+	if ddprof.Device.Vendor != "" {
+		p.deviceInfo.Vendor = ddprof.Device.Vendor
+	}
+	if ddprof.Metadata.Device != nil {
+		if f, ok := ddprof.Metadata.Device.Fields["type"]; ok && f.Value != "" {
+			p.deviceInfo.DeviceType = f.Value
+		}
 	}
 }
 
@@ -91,7 +111,7 @@ func (p *DevicePoller) Run(ctx context.Context) {
 	defer ticker.Stop()
 
 	// Poll immediately on start
-	if err := p.poll(ctx); err != nil {
+	if err := p.Poll(ctx, time.Now()); err != nil {
 		p.logger.Error("poll failed", zap.Error(err))
 	}
 
@@ -101,15 +121,17 @@ func (p *DevicePoller) Run(ctx context.Context) {
 			p.logger.Info("stopping device poller")
 			return
 		case <-ticker.C:
-			if err := p.poll(ctx); err != nil {
+			if err := p.Poll(ctx, time.Now()); err != nil {
 				p.logger.Error("poll failed", zap.Error(err))
 			}
 		}
 	}
 }
 
-func (p *DevicePoller) poll(ctx context.Context) error {
-	pollTime := time.Now()
+// Poll executes a single poll cycle. The caller controls the timestamp for
+// deterministic testing of rate computation.
+func (p *DevicePoller) Poll(ctx context.Context, now time.Time) error {
+	pollTime := now
 
 	// 1. GET sysUpTime
 	sysUpTime, err := p.getSysUpTime()
@@ -152,7 +174,7 @@ func (p *DevicePoller) poll(ctx context.Context) error {
 		OIDIfInErrors, OIDIfOutErrors,
 		OIDIfInDiscards, OIDIfOutDiscards,
 	}
-	counters, err := snmp.WalkTable(p.client, counterOIDs)
+	counters, err := snmplib.WalkTable(p.client, counterOIDs)
 	if err != nil {
 		return fmt.Errorf("walking counter columns: %w", err)
 	}
@@ -222,13 +244,56 @@ func (p *DevicePoller) poll(ctx context.Context) error {
 		}
 	}
 
+	// 11. Profile-driven metrics (Datadog profiles)
+	var resolvedCount int
+	if p.resolver != nil {
+		resolved, err := p.resolver.Resolve(ctx, sysUpTime, pollTime)
+		if err != nil {
+			p.logger.Error("resolving profile metrics", zap.Error(err))
+		} else {
+			resolvedCount = len(resolved)
+			p.emitResolved(ctx, resolved, pollTime)
+		}
+	}
+
 	p.logger.Info("poll complete",
 		zap.Int("interfaces", len(ifaceMetrics)),
 		zap.Int("sensors", len(sensorMetrics)),
+		zap.Int("resolved", resolvedCount),
 		zap.Duration("duration", time.Since(pollTime)),
 	)
 
 	return nil
+}
+
+// emitResolved groups resolved metrics by data stream and emits them.
+func (p *DevicePoller) emitResolved(ctx context.Context, metrics []ResolvedMetric, pollTime time.Time) {
+	byStream := make(map[string][]emit.GenericMetric)
+	for _, rm := range metrics {
+		gm := emit.GenericMetric{
+			Name:      rm.Name,
+			Value:     rm.Value,
+			RateValue: rm.RateValue,
+			Type:      rm.Type,
+			Tags:      rm.Tags,
+			Index:     rm.Index,
+		}
+		byStream[rm.DataStream] = append(byStream[rm.DataStream], gm)
+	}
+
+	for stream, gms := range byStream {
+		var err error
+		if stream == "snmp.device" {
+			err = p.emitter.EmitDeviceMetrics(ctx, p.deviceInfo, gms, pollTime)
+		} else {
+			err = p.emitter.EmitGenericMetrics(ctx, p.deviceInfo, stream, gms, pollTime)
+		}
+		if err != nil {
+			p.logger.Error("emitting resolved metrics",
+				zap.String("stream", stream),
+				zap.Error(err))
+		}
+	}
 }
 
 func (p *DevicePoller) getSysUpTime() (uint32, error) {
@@ -244,7 +309,7 @@ func (p *DevicePoller) getSysUpTime() (uint32, error) {
 
 func (p *DevicePoller) cacheLabels(indices map[string]bool) error {
 	labelOIDs := []string{OIDIfName, OIDIfAlias, OIDIfType, OIDIfHighSpeed, OIDIfMtu}
-	table, err := snmp.WalkTable(p.client, labelOIDs)
+	table, err := snmplib.WalkTable(p.client, labelOIDs)
 	if err != nil {
 		return err
 	}

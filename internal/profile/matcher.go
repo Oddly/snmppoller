@@ -12,6 +12,7 @@ type Matcher struct {
 }
 
 // NewMatcher creates a Matcher from loaded profiles.
+// If profiles is nil or empty, uses the built-in generic profile.
 func NewMatcher(profiles []*Profile) *Matcher {
 	m := &Matcher{}
 
@@ -21,6 +22,20 @@ func NewMatcher(profiles []*Profile) *Matcher {
 		} else {
 			m.profiles = append(m.profiles, p)
 		}
+	}
+
+	// If no external defaults loaded, use built-in sensors as defaults
+	if m.defaults == nil {
+		m.defaults = &Profile{
+			Name:       "_defaults",
+			IsDefaults: true,
+			Sensors:    BuiltinSensors(),
+		}
+	}
+
+	// If no profiles loaded at all, add the built-in generic
+	if len(m.profiles) == 0 {
+		m.profiles = append(m.profiles, BuiltinGeneric())
 	}
 
 	// Sort profiles so longer sysObjectID prefixes come first
@@ -49,17 +64,15 @@ func (m *Matcher) Match(sysObjectID string) *Profile {
 	}
 
 	if best == nil {
-		return nil
+		// Should not happen since built-in generic matches ".1.3.",
+		// but return a safe fallback just in case.
+		best = BuiltinGeneric()
 	}
 
 	// Merge defaults sensors into the matched profile
-	if m.defaults != nil {
-		merged := *best
-		merged.Sensors = append(append([]SensorConfig{}, m.defaults.Sensors...), best.Sensors...)
-		return &merged
-	}
-
-	return best
+	merged := *best
+	merged.Sensors = append(append([]SensorConfig{}, m.defaults.Sensors...), best.Sensors...)
+	return &merged
 }
 
 func maxPrefixLen(prefixes []string) int {

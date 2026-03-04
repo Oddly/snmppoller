@@ -42,7 +42,7 @@ func TestMatcher_LongestPrefix(t *testing.T) {
 	}
 }
 
-func TestMatcher_NoMatch(t *testing.T) {
+func TestMatcher_FallsBackToBuiltinGeneric(t *testing.T) {
 	profiles := []*Profile{
 		{
 			Name:         "cisco",
@@ -51,9 +51,16 @@ func TestMatcher_NoMatch(t *testing.T) {
 	}
 
 	m := NewMatcher(profiles)
-	p := m.Match(".1.3.6.1.4.1.2636.1.1.1") // Juniper
-	if p != nil {
-		t.Fatalf("expected nil, got %q", p.Name)
+	p := m.Match(".1.3.6.1.4.1.2636.1.1.1") // Juniper — no specific profile
+	if p == nil {
+		t.Fatal("expected built-in generic profile, got nil")
+	}
+	if p.Name != "generic" {
+		t.Errorf("expected generic profile, got %q", p.Name)
+	}
+	// Built-in generic should have default sensors merged in
+	if len(p.Sensors) == 0 {
+		t.Error("expected built-in sensors, got none")
 	}
 }
 
