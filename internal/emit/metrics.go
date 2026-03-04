@@ -10,17 +10,21 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // Emitter builds pmetric.Metrics and sends them over OTLP gRPC.
 type Emitter struct {
-	client pmetricotlp.GRPCClient
-	conn   *grpc.ClientConn
-	logger *zap.Logger
+	client            pmetricotlp.GRPCClient
+	conn              *grpc.ClientConn
+	logger            *zap.Logger
+	maxRetries        int
+	retryInitialDelay time.Duration
 }
 
-func NewEmitter(endpoint string, insecureTLS bool, logger *zap.Logger) (*Emitter, error) {
+func NewEmitter(endpoint string, insecureTLS bool, maxRetries int, retryInitialDelay time.Duration, logger *zap.Logger) (*Emitter, error) {
 	var opts []grpc.DialOption
 	if insecureTLS {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -34,9 +38,11 @@ func NewEmitter(endpoint string, insecureTLS bool, logger *zap.Logger) (*Emitter
 	client := pmetricotlp.NewGRPCClient(conn)
 
 	return &Emitter{
-		client: client,
-		conn:   conn,
-		logger: logger,
+		client:            client,
+		conn:              conn,
+		logger:            logger,
+		maxRetries:        maxRetries,
+		retryInitialDelay: retryInitialDelay,
 	}, nil
 }
 
@@ -180,12 +186,16 @@ func addGenericMetric(sm pmetric.ScopeMetrics, name string, gm GenericMetric, ts
 		attrs.PutStr("table", gm.Table)
 	}
 
-	// For counter types that have a computed rate, emit the rate as a gauge.
-	// Raw counter value is always emitted as a gauge (matching Datadog behavior).
-	addGaugeDP(sm, name, gm.Value, ts, attrs)
-
-	if gm.RateValue != nil {
-		addGaugeDP(sm, name+".rate", *gm.RateValue, ts, attrs)
+	// Counter types may have both a raw value and a computed rate. To avoid
+	// ES mapping conflicts (flat float vs nested object), always use .value
+	// suffix for types that can produce a .rate sibling.
+	if isRateCapable(gm.Type) {
+		addGaugeDP(sm, name+".value", gm.Value, ts, attrs)
+		if gm.RateValue != nil {
+			addGaugeDP(sm, name+".rate", *gm.RateValue, ts, attrs)
+		}
+	} else {
+		addGaugeDP(sm, name, gm.Value, ts, attrs)
 	}
 }
 
@@ -273,18 +283,61 @@ func (e *Emitter) EmitSensorMetrics(ctx context.Context, device DeviceInfo, sens
 
 func (e *Emitter) export(ctx context.Context, md pmetric.Metrics) error {
 	req := pmetricotlp.NewExportRequestFromMetrics(md)
-	_, err := e.client.Export(ctx, req)
-	if err != nil {
-		e.logger.Error("OTLP export failed", zap.Error(err))
-		return err
+	delay := e.retryInitialDelay
+
+	var lastErr error
+	for attempt := 0; attempt <= e.maxRetries; attempt++ {
+		if attempt > 0 {
+			e.logger.Warn("retrying OTLP export",
+				zap.Int("attempt", attempt),
+				zap.Duration("delay", delay),
+				zap.Error(lastErr))
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+			delay *= 2
+		}
+
+		_, err := e.client.Export(ctx, req)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+
+		if !isRetryable(err) {
+			e.logger.Error("OTLP export failed (non-retryable)", zap.Error(err))
+			return err
+		}
 	}
-	return nil
+
+	e.logger.Error("OTLP export failed after retries",
+		zap.Int("attempts", e.maxRetries+1),
+		zap.Error(lastErr))
+	return lastErr
+}
+
+func isRetryable(err error) bool {
+	s, ok := status.FromError(err)
+	if !ok {
+		return false
+	}
+	switch s.Code() {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
+		return true
+	}
+	return false
 }
 
 func setResourceAttrs(res pcommon.Resource, device DeviceInfo, dataset string) {
 	attrs := res.Attributes()
 	attrs.PutStr("device.ip", device.IP)
-	attrs.PutStr("device.name", device.SysName)
+	name := device.SysName
+	if name == "" {
+		name = device.IP
+	}
+	attrs.PutStr("device.name", name)
 	if device.Vendor != "" {
 		attrs.PutStr("device.vendor", device.Vendor)
 	}
@@ -330,4 +383,13 @@ func maybeAddGaugeDP(sm pmetric.ScopeMetrics, name string, value *float64, ts pc
 	if value != nil {
 		addGaugeDP(sm, name, *value, ts, attrs)
 	}
+}
+
+// isRateCapable returns true for metric types that produce a .rate sibling.
+func isRateCapable(metricType string) bool {
+	switch metricType {
+	case "rate", "monotonic_count", "monotonic_count_and_rate":
+		return true
+	}
+	return false
 }

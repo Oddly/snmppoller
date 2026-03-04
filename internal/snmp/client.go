@@ -15,9 +15,11 @@ type Client struct {
 	logger *zap.Logger
 
 	// Adaptive max-repetitions state
-	maxReps       uint32
+	maxReps        uint32
 	maxRepsCeiling uint32
-	autoReduce    bool
+	autoReduce     bool
+
+	walkTimeout time.Duration
 }
 
 // ClientConfig holds parameters for creating an SNMP client.
@@ -30,12 +32,19 @@ type ClientConfig struct {
 	Retries        int
 	MaxRepetitions uint32
 	AutoReduce     bool
+	WalkTimeout    time.Duration
+	V3             *V3Params
 }
 
 func NewClient(cfg ClientConfig, logger *zap.Logger) *Client {
 	maxReps := cfg.MaxRepetitions
 	if maxReps == 0 {
 		maxReps = 25
+	}
+
+	walkTimeout := cfg.WalkTimeout
+	if walkTimeout == 0 {
+		walkTimeout = 30 * time.Second
 	}
 
 	s := &gosnmp.GoSNMP{
@@ -48,12 +57,26 @@ func NewClient(cfg ClientConfig, logger *zap.Logger) *Client {
 		MaxRepetitions: maxReps,
 	}
 
+	// SNMPv3 USM setup
+	if cfg.Version == gosnmp.Version3 && cfg.V3 != nil {
+		s.SecurityModel = gosnmp.UserSecurityModel
+		s.MsgFlags = ParseSecurityLevel(cfg.V3.SecurityLevel)
+		s.SecurityParameters = &gosnmp.UsmSecurityParameters{
+			UserName:                 cfg.V3.User,
+			AuthenticationProtocol:   ParseAuthProtocol(cfg.V3.AuthProtocol),
+			AuthenticationPassphrase: cfg.V3.AuthPassword,
+			PrivacyProtocol:          ParsePrivProtocol(cfg.V3.PrivProtocol),
+			PrivacyPassphrase:        cfg.V3.PrivPassword,
+		}
+	}
+
 	return &Client{
 		snmp:           s,
 		logger:         logger,
 		maxReps:        maxReps,
 		maxRepsCeiling: maxReps,
 		autoReduce:     cfg.AutoReduce,
+		walkTimeout:    walkTimeout,
 	}
 }
 
@@ -78,8 +101,27 @@ func (c *Client) Get(oids []string) (*gosnmp.SnmpPacket, error) {
 }
 
 // WalkColumn performs a GETBULK walk of a single column OID.
-// Returns a map of index suffix → PDU.
+// Returns a map of index suffix → PDU. Enforces the configured walk timeout.
 func (c *Client) WalkColumn(columnOID string) (map[string]gosnmp.SnmpPDU, error) {
+	type walkResult struct {
+		data map[string]gosnmp.SnmpPDU
+		err  error
+	}
+	ch := make(chan walkResult, 1)
+	go func() {
+		data, err := c.walkColumnInternal(columnOID)
+		ch <- walkResult{data, err}
+	}()
+
+	select {
+	case res := <-ch:
+		return res.data, res.err
+	case <-time.After(c.walkTimeout):
+		return nil, fmt.Errorf("SNMP walk %s: timed out after %s", columnOID, c.walkTimeout)
+	}
+}
+
+func (c *Client) walkColumnInternal(columnOID string) (map[string]gosnmp.SnmpPDU, error) {
 	result := make(map[string]gosnmp.SnmpPDU)
 
 	err := c.snmp.BulkWalk(columnOID, func(pdu gosnmp.SnmpPDU) error {
@@ -144,4 +186,66 @@ func isTooBig(err error) bool {
 // Target returns the device target address.
 func (c *Client) Target() string {
 	return c.snmp.Target
+}
+
+// V3Params holds SNMPv3 USM authentication parameters.
+type V3Params struct {
+	SecurityLevel string // "noAuthNoPriv", "authNoPriv", "authPriv"
+	User          string
+	AuthProtocol  string // "MD5", "SHA", "SHA224", "SHA256", "SHA384", "SHA512"
+	AuthPassword  string
+	PrivProtocol  string // "DES", "AES", "AES192", "AES256", "AES192C", "AES256C"
+	PrivPassword  string
+}
+
+// ParseSecurityLevel maps a config string to gosnmp message flags.
+func ParseSecurityLevel(level string) gosnmp.SnmpV3MsgFlags {
+	switch strings.ToLower(level) {
+	case "authpriv":
+		return gosnmp.AuthPriv
+	case "authnopriv":
+		return gosnmp.AuthNoPriv
+	default:
+		return gosnmp.NoAuthNoPriv
+	}
+}
+
+// ParseAuthProtocol maps a config string to a gosnmp auth protocol.
+func ParseAuthProtocol(proto string) gosnmp.SnmpV3AuthProtocol {
+	switch strings.ToUpper(proto) {
+	case "MD5":
+		return gosnmp.MD5
+	case "SHA":
+		return gosnmp.SHA
+	case "SHA224":
+		return gosnmp.SHA224
+	case "SHA256":
+		return gosnmp.SHA256
+	case "SHA384":
+		return gosnmp.SHA384
+	case "SHA512":
+		return gosnmp.SHA512
+	default:
+		return gosnmp.NoAuth
+	}
+}
+
+// ParsePrivProtocol maps a config string to a gosnmp privacy protocol.
+func ParsePrivProtocol(proto string) gosnmp.SnmpV3PrivProtocol {
+	switch strings.ToUpper(proto) {
+	case "DES":
+		return gosnmp.DES
+	case "AES":
+		return gosnmp.AES
+	case "AES192":
+		return gosnmp.AES192
+	case "AES256":
+		return gosnmp.AES256
+	case "AES192C":
+		return gosnmp.AES192C
+	case "AES256C":
+		return gosnmp.AES256C
+	default:
+		return gosnmp.NoPriv
+	}
 }

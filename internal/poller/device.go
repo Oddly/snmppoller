@@ -6,6 +6,7 @@ import (
 	"maps"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gosnmp/gosnmp"
@@ -62,6 +63,15 @@ type DevicePoller struct {
 
 	// Datadog profile-driven metric resolver (nil when using legacy mode)
 	resolver *MetricResolver
+
+	// StaggerDelay is an optional delay before the first poll to spread
+	// device polls across the collection interval.
+	StaggerDelay time.Duration
+
+	// Availability tracking
+	consecutiveFailures int
+	deviceState         string // "reachable" or "unreachable"
+	lastProbeTime       time.Time
 }
 
 // InterfaceLabels caches the label columns for an interface.
@@ -96,6 +106,15 @@ func NewDevicePoller(
 func (p *DevicePoller) SetDDProfile(ddprof *profile.DDProfile) {
 	p.resolver = NewMetricResolver(p.client, ddprof, p.rates, p.logger)
 
+	// Use DD profile filename (sans .yaml) as the canonical profile name.
+	name := ddprof.Filename
+	if strings.HasSuffix(name, ".yaml") {
+		name = strings.TrimSuffix(name, ".yaml")
+	} else if strings.HasSuffix(name, ".yml") {
+		name = strings.TrimSuffix(name, ".yml")
+	}
+	p.deviceInfo.ProfileName = name
+
 	// Populate device info from profile metadata
 	if ddprof.Device.Vendor != "" {
 		p.deviceInfo.Vendor = ddprof.Device.Vendor
@@ -109,13 +128,21 @@ func (p *DevicePoller) SetDDProfile(ddprof *profile.DDProfile) {
 
 // Run starts the polling loop. Blocks until ctx is cancelled.
 func (p *DevicePoller) Run(ctx context.Context) {
+	// Apply stagger delay before the first poll to spread device polls.
+	if p.StaggerDelay > 0 {
+		p.logger.Info("staggering first poll", zap.Duration("delay", p.StaggerDelay))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(p.StaggerDelay):
+		}
+	}
+
 	ticker := time.NewTicker(p.config.CollectionInterval)
 	defer ticker.Stop()
 
-	// Poll immediately on start
-	if err := p.Poll(ctx, time.Now()); err != nil {
-		p.logger.Error("poll failed", zap.Error(err))
-	}
+	// Poll immediately on start (after stagger)
+	p.doPoll(ctx, time.Now())
 
 	for {
 		select {
@@ -123,11 +150,48 @@ func (p *DevicePoller) Run(ctx context.Context) {
 			p.logger.Info("stopping device poller")
 			return
 		case <-ticker.C:
-			if err := p.Poll(ctx, time.Now()); err != nil {
-				p.logger.Error("poll failed", zap.Error(err))
-			}
+			p.doPoll(ctx, time.Now())
 		}
 	}
+}
+
+// doPoll wraps Poll with device availability tracking.
+func (p *DevicePoller) doPoll(ctx context.Context, now time.Time) {
+	avail := p.config.SNMP.Availability
+
+	if p.deviceState == "unreachable" {
+		// Only probe at the unreachable interval.
+		if now.Sub(p.lastProbeTime) < avail.UnreachableInterval {
+			return
+		}
+		p.lastProbeTime = now
+
+		// Lightweight probe: GET sysUpTime
+		_, err := p.getSysUpTime()
+		if err != nil {
+			p.logger.Debug("unreachable device probe failed", zap.Error(err))
+			return
+		}
+
+		// Device is back
+		p.deviceState = "reachable"
+		p.consecutiveFailures = 0
+		p.logger.Info("device reachable again")
+	}
+
+	if err := p.Poll(ctx, now); err != nil {
+		p.logger.Error("poll failed", zap.Error(err))
+		p.consecutiveFailures++
+		if avail.UnreachableThreshold > 0 && p.consecutiveFailures >= avail.UnreachableThreshold {
+			p.deviceState = "unreachable"
+			p.lastProbeTime = now
+			p.logger.Warn("device marked unreachable",
+				zap.Int("consecutive_failures", p.consecutiveFailures))
+		}
+		return
+	}
+
+	p.consecutiveFailures = 0
 }
 
 // Poll executes a single poll cycle. The caller controls the timestamp for
@@ -166,16 +230,19 @@ func (p *DevicePoller) Poll(ctx context.Context, now time.Time) error {
 		}
 	}
 
-	// Walk sensors from legacy profile (always, if profile exists)
-	sensorMetrics, err := p.pollSensors(sysUpTime, pollTime)
-	if err != nil {
-		p.logger.Error("polling sensors", zap.Error(err))
-	}
-	sensorCount = len(sensorMetrics)
+	// Walk sensors from legacy profile (only when DD resolver is not active,
+	// since the resolver already handles all metrics from the DD profile).
+	if p.resolver == nil {
+		sensorMetrics, err := p.pollSensors(sysUpTime, pollTime)
+		if err != nil {
+			p.logger.Error("polling sensors", zap.Error(err))
+		}
+		sensorCount = len(sensorMetrics)
 
-	if sensorCount > 0 {
-		if err := p.emitter.EmitSensorMetrics(ctx, p.deviceInfo, sensorMetrics, pollTime); err != nil {
-			p.logger.Error("emitting sensor metrics", zap.Error(err))
+		if sensorCount > 0 {
+			if err := p.emitter.EmitSensorMetrics(ctx, p.deviceInfo, sensorMetrics, pollTime); err != nil {
+				p.logger.Error("emitting sensor metrics", zap.Error(err))
+			}
 		}
 	}
 
@@ -534,7 +601,7 @@ func (p *DevicePoller) cacheDeviceInfo() {
 		}
 	}
 
-	if p.profile != nil {
+	if p.resolver == nil && p.profile != nil {
 		p.deviceInfo.ProfileName = p.profile.Name
 	}
 }

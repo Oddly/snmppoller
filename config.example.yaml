@@ -1,6 +1,9 @@
 otlp:
   endpoint: "localhost:4317"
   insecure: true
+  # Retry configuration for OTLP exports (retries on Unavailable, DeadlineExceeded, ResourceExhausted)
+  # max_retries: 3
+  # retry_initial_delay: 500ms
 
 # Zero-config: just point at a network and go.
 # No profiles_dir needed — built-in defaults handle standard MIBs.
@@ -10,11 +13,31 @@ discovery:
       community: "public"
       version: "2c"
 
+    # SNMPv3 network discovery:
+    # - cidr: "10.0.1.0/24"
+    #   version: "v3"
+    #   security_level: "authPriv"     # noAuthNoPriv, authNoPriv, authPriv
+    #   user: "snmpuser"
+    #   auth_protocol: "SHA256"        # MD5, SHA, SHA224, SHA256, SHA384, SHA512
+    #   auth_password: "${SNMP_AUTH_PASS}"
+    #   priv_protocol: "AES256"        # DES, AES, AES192, AES256, AES192C, AES256C
+    #   priv_password: "${SNMP_PRIV_PASS}"
+
   # Or list devices explicitly:
   # devices:
   #   - endpoint: "10.0.0.1:161"
   #     community: "public"
   #     version: "2c"
+  #
+  #   # SNMPv3 device:
+  #   - endpoint: "10.0.0.2:161"
+  #     version: "v3"
+  #     security_level: "authPriv"
+  #     user: "snmpuser"
+  #     auth_protocol: "SHA256"
+  #     auth_password: "${SNMP_AUTH_PASS}"
+  #     priv_protocol: "AES256"
+  #     priv_password: "${SNMP_PRIV_PASS}"
 
 collection_interval: 60s
 timeout: 10s
@@ -32,6 +55,17 @@ snmp:
   getbulk:
     max_repetitions: 25
     auto_reduce_on_toobig: true
+    # walk_timeout: 30s           # Per-column walk timeout (default 30s)
+
+  # Availability tracking: unreachable devices are probed at a slower interval
+  # instead of attempting full polls every cycle.
+  # availability:
+  #   unreachable_threshold: 3    # Consecutive failures before marking unreachable
+  #   unreachable_interval: 5m    # How often to probe unreachable devices
+  #   probe_timeout: 3s           # Timeout for availability probes
+
+  # polling:
+  #   stagger: true               # Spread device polls across the interval (default true)
 
 interface_filter:
   exclude_types: [24, 1]

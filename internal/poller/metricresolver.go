@@ -3,6 +3,7 @@ package poller
 import (
 	"context"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -241,7 +242,12 @@ func (r *MetricResolver) buildRowTags(tags []profile.DDMetricTag, tagColumns map
 			oid := normalizeOIDDot(tag.Symbol.OID)
 			if col, ok := tagColumns[oid]; ok {
 				if pdu, found := col[idx]; found {
-					val := pduToString(pdu)
+					var val string
+					if tag.Symbol.Format != "" {
+						val = formatPDUValue(pdu, tag.Symbol.Format)
+					} else {
+						val = pduToString(pdu)
+					}
 					// Apply mapping if present
 					if len(tag.Mapping) > 0 {
 						if intVal, err := strconv.Atoi(val); err == nil {
@@ -265,6 +271,11 @@ func (r *MetricResolver) buildRowTags(tags []profile.DDMetricTag, tagColumns map
 							val = mapped
 						}
 					}
+				}
+				// Skip tags whose resolved value is identical to the row
+				// index — that information is already in the index dimension.
+				if val == idx {
+					continue
 				}
 				result[tag.Tag] = val
 			}
@@ -305,6 +316,21 @@ func copyTags(src map[string]string) map[string]string {
 		dst[k] = v
 	}
 	return dst
+}
+
+// formatPDUValue formats a PDU value according to a Datadog profile format hint.
+func formatPDUValue(pdu gosnmp.SnmpPDU, format string) string {
+	switch format {
+	case "mac_address":
+		if b, ok := pdu.Value.([]byte); ok && len(b) == 6 {
+			return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3], b[4], b[5])
+		}
+	case "ip_address":
+		if b, ok := pdu.Value.([]byte); ok && (len(b) == 4 || len(b) == 16) {
+			return net.IP(b).String()
+		}
+	}
+	return pduToString(pdu)
 }
 
 // normalizeOIDDot ensures the OID has a leading dot.

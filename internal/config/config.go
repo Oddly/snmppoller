@@ -22,9 +22,11 @@ type Config struct {
 }
 
 type OTLPConfig struct {
-	Endpoint string    `yaml:"endpoint"`
-	Insecure bool      `yaml:"insecure"`
-	TLS      TLSConfig `yaml:"tls"`
+	Endpoint          string        `yaml:"endpoint"`
+	Insecure          bool          `yaml:"insecure"`
+	TLS               TLSConfig     `yaml:"tls"`
+	MaxRetries        int           `yaml:"max_retries"`
+	RetryInitialDelay time.Duration `yaml:"retry_initial_delay"`
 }
 
 type TLSConfig struct {
@@ -51,9 +53,15 @@ type NetworkConfig struct {
 }
 
 type DeviceConfig struct {
-	Endpoint  string `yaml:"endpoint"`
-	Community string `yaml:"community"`
-	Version   string `yaml:"version"`
+	Endpoint      string `yaml:"endpoint"`
+	Community     string `yaml:"community"`
+	Version       string `yaml:"version"`
+	SecurityLevel string `yaml:"security_level"`
+	User          string `yaml:"user"`
+	AuthProtocol  string `yaml:"auth_protocol"`
+	AuthPassword  string `yaml:"auth_password"`
+	PrivProtocol  string `yaml:"priv_protocol"`
+	PrivPassword  string `yaml:"priv_password"`
 }
 
 type CountersConfig struct {
@@ -134,6 +142,10 @@ func Load(path string) (*Config, error) {
 		Timeout:            10 * time.Second,
 		Retries:            2,
 		ProfilesDir:        "",
+		OTLP: OTLPConfig{
+			MaxRetries:        3,
+			RetryInitialDelay: 500 * time.Millisecond,
+		},
 		Counters: CountersConfig{
 			ComputeRate:        true,
 			RateUnit:           "per_second",

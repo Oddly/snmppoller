@@ -4,12 +4,14 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"net"
 	"os"
 	"os/signal"
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/gosnmp/gosnmp"
 	"go.uber.org/zap"
@@ -76,7 +78,7 @@ func main() {
 	logger.Info("profiles ready")
 
 	// Create OTLP emitter
-	emitter, err := emit.NewEmitter(cfg.OTLP.Endpoint, cfg.OTLP.Insecure, logger)
+	emitter, err := emit.NewEmitter(cfg.OTLP.Endpoint, cfg.OTLP.Insecure, cfg.OTLP.MaxRetries, cfg.OTLP.RetryInitialDelay, logger)
 	if err != nil {
 		logger.Fatal("creating OTLP emitter", zap.Error(err))
 	}
@@ -94,7 +96,7 @@ func main() {
 		discovered := scanner.ScanNetworks(cfg.Discovery.Networks)
 
 		for _, dev := range discovered {
-			startPoller(dev.Target, dev.Port, dev.Community, dev.Version, cfg, legacyMatcher, ddMatcher, emitter, logger, &wg, ctx)
+			startPoller(dev.Target, dev.Port, dev.Community, dev.Version, dev.V3Params, cfg, legacyMatcher, ddMatcher, emitter, logger, &wg, ctx)
 		}
 	}
 
@@ -107,11 +109,26 @@ func main() {
 		}
 
 		version := gosnmp.Version2c
-		if dev.Version == "v1" {
+		switch dev.Version {
+		case "v1":
 			version = gosnmp.Version1
+		case "v3":
+			version = gosnmp.Version3
 		}
 
-		startPoller(target, port, dev.Community, version, cfg, legacyMatcher, ddMatcher, emitter, logger, &wg, ctx)
+		var v3 *snmp.V3Params
+		if version == gosnmp.Version3 {
+			v3 = &snmp.V3Params{
+				SecurityLevel: dev.SecurityLevel,
+				User:          dev.User,
+				AuthProtocol:  dev.AuthProtocol,
+				AuthPassword:  dev.AuthPassword,
+				PrivProtocol:  dev.PrivProtocol,
+				PrivPassword:  dev.PrivPassword,
+			}
+		}
+
+		startPoller(target, port, dev.Community, version, v3, cfg, legacyMatcher, ddMatcher, emitter, logger, &wg, ctx)
 	}
 
 	if len(cfg.Discovery.Networks) == 0 && len(cfg.Discovery.Devices) == 0 {
@@ -129,6 +146,7 @@ func main() {
 
 func startPoller(
 	target string, port uint16, community string, version gosnmp.SnmpVersion,
+	v3 *snmp.V3Params,
 	cfg *config.Config, legacyMatcher *profile.Matcher, ddMatcher *profile.DDMatcher,
 	emitter *emit.Emitter, logger *zap.Logger, wg *sync.WaitGroup, ctx context.Context,
 ) {
@@ -141,6 +159,8 @@ func startPoller(
 		Retries:        cfg.Retries,
 		MaxRepetitions: uint32(cfg.SNMP.GetBulk.MaxRepetitions),
 		AutoReduce:     cfg.SNMP.GetBulk.AutoReduceOnTooBig,
+		WalkTimeout:    cfg.SNMP.GetBulk.WalkTimeout,
+		V3:             v3,
 	}, logger)
 
 	if err := client.Connect(); err != nil {
@@ -163,6 +183,11 @@ func startPoller(
 		}
 	}
 
+	// Compute stagger delay to spread polls across the interval.
+	if cfg.SNMP.Polling.Stagger {
+		dp.StaggerDelay = computeStagger(target, cfg.CollectionInterval)
+	}
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -175,6 +200,12 @@ func startPoller(
 		zap.Uint16("port", port),
 		zap.String("profile", profileName(prof)),
 	)
+}
+
+func computeStagger(target string, interval time.Duration) time.Duration {
+	h := fnv.New32a()
+	h.Write([]byte(target))
+	return time.Duration(h.Sum32()%uint32(interval.Milliseconds())) * time.Millisecond
 }
 
 func parseEndpoint(endpoint string) (string, uint16, error) {
