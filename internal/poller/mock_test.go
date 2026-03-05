@@ -71,6 +71,41 @@ func (f *failableMockClient) Get(oids []string) (*gosnmp.SnmpPacket, error) {
 	return f.MockSNMPClient.Get(oids)
 }
 
+// countingMockClient wraps MockSNMPClient and counts WalkColumn calls per OID.
+type countingMockClient struct {
+	*MockSNMPClient
+	mu        sync.Mutex
+	walkCalls map[string]int
+	// emptyWalkOIDs causes WalkColumn to return empty for these OID prefixes.
+	emptyWalkOIDs []string
+}
+
+func newCountingMockClient(target string, snap *snmprec.Snapshot) *countingMockClient {
+	return &countingMockClient{
+		MockSNMPClient: NewMockSNMPClient(target, snap),
+		walkCalls:      make(map[string]int),
+	}
+}
+
+func (c *countingMockClient) WalkColumn(columnOID string) (map[string]gosnmp.SnmpPDU, error) {
+	c.mu.Lock()
+	c.walkCalls[columnOID]++
+	c.mu.Unlock()
+
+	for _, prefix := range c.emptyWalkOIDs {
+		if columnOID == prefix {
+			return nil, nil
+		}
+	}
+	return c.MockSNMPClient.WalkColumn(columnOID)
+}
+
+func (c *countingMockClient) WalkCount(oid string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.walkCalls[oid]
+}
+
 // InterfaceEmitCall captures a single call to EmitInterfaceMetrics.
 type InterfaceEmitCall struct {
 	Device     emit.DeviceInfo

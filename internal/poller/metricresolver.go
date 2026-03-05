@@ -28,31 +28,37 @@ type ResolvedMetric struct {
 	DataStream string            // snmp.interface, snmp.device, snmp.sensor
 }
 
+// tagCacheEntry holds a cached tag column walk result with an expiry time.
+type tagCacheEntry struct {
+	data    map[string]gosnmp.SnmpPDU
+	expires time.Time
+}
+
 // MetricResolver walks a Datadog profile's metrics and resolves them against an SNMP client.
 type MetricResolver struct {
-	client   SNMPClient
-	ddprof   *profile.DDProfile
-	rates    *snmplib.RateCalculator
-	logger   *zap.Logger
-	tagCache map[string]map[string]gosnmp.SnmpPDU // columnOID → (index → PDU), cached per-poll
+	client      SNMPClient
+	ddprof      *profile.DDProfile
+	rates       *snmplib.RateCalculator
+	logger      *zap.Logger
+	tagCacheTTL time.Duration
+	tagCache    map[string]*tagCacheEntry // columnOID → cached walk, persists across polls
 }
 
 // NewMetricResolver creates a resolver for the given profile.
 // It reuses the provided RateCalculator for counter rate computation.
 func NewMetricResolver(client SNMPClient, ddprof *profile.DDProfile, rates *snmplib.RateCalculator, logger *zap.Logger) *MetricResolver {
 	return &MetricResolver{
-		client: client,
-		ddprof: ddprof,
-		rates:  rates,
-		logger: logger,
+		client:      client,
+		ddprof:      ddprof,
+		rates:       rates,
+		logger:      logger,
+		tagCacheTTL: 5 * time.Minute,
+		tagCache:    make(map[string]*tagCacheEntry),
 	}
 }
 
 // Resolve walks all metrics in the profile and returns resolved data points.
 func (r *MetricResolver) Resolve(ctx context.Context, sysUpTime uint32, pollTime time.Time) ([]ResolvedMetric, error) {
-	r.tagCache = make(map[string]map[string]gosnmp.SnmpPDU)
-	defer func() { r.tagCache = nil }()
-
 	var results []ResolvedMetric
 
 	for i := range r.ddprof.Metrics {
@@ -143,8 +149,8 @@ func (r *MetricResolver) resolveTable(mc *profile.DDMetricConfig, sysUpTime uint
 		return nil, fmt.Errorf("walking table %s: %w", mc.Table.Name, err)
 	}
 
-	// Resolve tag columns (cached)
-	tagColumns := r.resolveTagColumns(mc.MetricTags)
+	// Resolve tag columns (cached with TTL)
+	tagColumns := r.resolveTagColumns(mc.MetricTags, pollTime)
 
 	// Determine data stream from tags
 	dataStream := classifyDataStream(mc.MetricTags)
@@ -205,26 +211,29 @@ func (r *MetricResolver) resolveTable(mc *profile.DDMetricConfig, sysUpTime uint
 	return results, nil
 }
 
-// resolveTagColumns walks tag column OIDs (once per poll, cached).
-func (r *MetricResolver) resolveTagColumns(tags []profile.DDMetricTag) map[string]map[string]gosnmp.SnmpPDU {
+// resolveTagColumns walks tag column OIDs, using a persistent cache with TTL.
+// Tag columns (interface names, aliases, types) rarely change, so we avoid
+// re-walking them every poll cycle.
+func (r *MetricResolver) resolveTagColumns(tags []profile.DDMetricTag, now time.Time) map[string]map[string]gosnmp.SnmpPDU {
 	cols := make(map[string]map[string]gosnmp.SnmpPDU)
 	for _, tag := range tags {
 		if tag.Symbol == nil {
 			continue
 		}
 		oid := normalizeOIDDot(tag.Symbol.OID)
-		if _, cached := r.tagCache[oid]; !cached {
+		entry := r.tagCache[oid]
+		if entry == nil || now.After(entry.expires) {
 			walked, err := r.client.WalkColumn(oid)
 			if err != nil {
 				r.logger.Warn("tag column walk failed",
 					zap.String("oid", oid),
 					zap.Error(err))
-				r.tagCache[oid] = make(map[string]gosnmp.SnmpPDU)
-			} else {
-				r.tagCache[oid] = walked
+				walked = make(map[string]gosnmp.SnmpPDU)
 			}
+			entry = &tagCacheEntry{data: walked, expires: now.Add(r.tagCacheTTL)}
+			r.tagCache[oid] = entry
 		}
-		cols[oid] = r.tagCache[oid]
+		cols[oid] = entry.data
 	}
 	return cols
 }

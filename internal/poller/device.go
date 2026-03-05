@@ -35,10 +35,18 @@ const (
 	OIDIfOperStatus  = ".1.3.6.1.2.1.2.2.1.8"
 	OIDIfAdminStatus = ".1.3.6.1.2.1.2.2.1.7"
 
-	OIDIfHCInOctets    = ".1.3.6.1.2.1.31.1.1.1.6"
-	OIDIfHCOutOctets   = ".1.3.6.1.2.1.31.1.1.1.10"
-	OIDIfHCInUcastPkts = ".1.3.6.1.2.1.31.1.1.1.7"
+	// 64-bit HC counters (preferred)
+	OIDIfHCInOctets     = ".1.3.6.1.2.1.31.1.1.1.6"
+	OIDIfHCOutOctets    = ".1.3.6.1.2.1.31.1.1.1.10"
+	OIDIfHCInUcastPkts  = ".1.3.6.1.2.1.31.1.1.1.7"
 	OIDIfHCOutUcastPkts = ".1.3.6.1.2.1.31.1.1.1.11"
+
+	// 32-bit fallback counters
+	OIDIfInOctets      = ".1.3.6.1.2.1.2.2.1.10"
+	OIDIfOutOctets     = ".1.3.6.1.2.1.2.2.1.16"
+	OIDIfInUcastPkts   = ".1.3.6.1.2.1.2.2.1.11"
+	OIDIfOutUcastPkts  = ".1.3.6.1.2.1.2.2.1.17"
+
 	OIDIfInErrors      = ".1.3.6.1.2.1.2.2.1.14"
 	OIDIfOutErrors     = ".1.3.6.1.2.1.2.2.1.20"
 	OIDIfInDiscards    = ".1.3.6.1.2.1.2.2.1.13"
@@ -73,6 +81,11 @@ type DevicePoller struct {
 	consecutiveFailures int
 	deviceState         string // "reachable" or "unreachable"
 	lastProbeTime       time.Time
+
+	// HC counter support: true = use 64-bit HC counters, false = 32-bit fallback.
+	// Detected on first legacy poll and cached for the device lifetime.
+	useHC    bool
+	hcProbed bool
 }
 
 // InterfaceLabels caches the label columns for an interface.
@@ -294,11 +307,32 @@ func (p *DevicePoller) pollLegacyInterfaces(ctx context.Context, sysUpTime uint3
 
 	filtered := p.filterInterfaces(indices, operStatus)
 
-	counterOIDs := []string{
-		OIDIfHCInOctets, OIDIfHCOutOctets,
-		OIDIfHCInUcastPkts, OIDIfHCOutUcastPkts,
-		OIDIfInErrors, OIDIfOutErrors,
-		OIDIfInDiscards, OIDIfOutDiscards,
+	// Detect HC counter support on first poll.
+	if !p.hcProbed {
+		p.hcProbed = true
+		p.useHC = true
+		probe, probeErr := p.client.WalkColumn(OIDIfHCInOctets)
+		if probeErr != nil || len(probe) == 0 {
+			p.useHC = false
+			p.logger.Info("device does not support 64-bit HC counters, using 32-bit fallback")
+		}
+	}
+
+	var counterOIDs []string
+	if p.useHC {
+		counterOIDs = []string{
+			OIDIfHCInOctets, OIDIfHCOutOctets,
+			OIDIfHCInUcastPkts, OIDIfHCOutUcastPkts,
+			OIDIfInErrors, OIDIfOutErrors,
+			OIDIfInDiscards, OIDIfOutDiscards,
+		}
+	} else {
+		counterOIDs = []string{
+			OIDIfInOctets, OIDIfOutOctets,
+			OIDIfInUcastPkts, OIDIfOutUcastPkts,
+			OIDIfInErrors, OIDIfOutErrors,
+			OIDIfInDiscards, OIDIfOutDiscards,
+		}
 	}
 	counters, err := snmplib.WalkTable(p.client, counterOIDs)
 	if err != nil {
@@ -335,10 +369,19 @@ func (p *DevicePoller) pollLegacyInterfaces(ctx context.Context, sysUpTime uint3
 		if row, ok := counters[idx]; ok {
 			maxRate := float64(labels.Speed) * 1e6 / 8 * 1.1
 
-			im.BytesRxRate = p.computeCounterRate(OIDIfHCInOctets, idx, row, pollTime, sysUpTime, discontTime, maxRate)
-			im.BytesTxRate = p.computeCounterRate(OIDIfHCOutOctets, idx, row, pollTime, sysUpTime, discontTime, maxRate)
-			im.PacketsRxRate = p.computeCounterRate(OIDIfHCInUcastPkts, idx, row, pollTime, sysUpTime, discontTime, 0)
-			im.PacketsTxRate = p.computeCounterRate(OIDIfHCOutUcastPkts, idx, row, pollTime, sysUpTime, discontTime, 0)
+			var oidRx, oidTx, oidPktsRx, oidPktsTx string
+			if p.useHC {
+				oidRx, oidTx = OIDIfHCInOctets, OIDIfHCOutOctets
+				oidPktsRx, oidPktsTx = OIDIfHCInUcastPkts, OIDIfHCOutUcastPkts
+			} else {
+				oidRx, oidTx = OIDIfInOctets, OIDIfOutOctets
+				oidPktsRx, oidPktsTx = OIDIfInUcastPkts, OIDIfOutUcastPkts
+			}
+
+			im.BytesRxRate = p.computeCounterRate(oidRx, idx, row, pollTime, sysUpTime, discontTime, maxRate)
+			im.BytesTxRate = p.computeCounterRate(oidTx, idx, row, pollTime, sysUpTime, discontTime, maxRate)
+			im.PacketsRxRate = p.computeCounterRate(oidPktsRx, idx, row, pollTime, sysUpTime, discontTime, 0)
+			im.PacketsTxRate = p.computeCounterRate(oidPktsTx, idx, row, pollTime, sysUpTime, discontTime, 0)
 			im.ErrorsRxRate = p.computeCounterRate(OIDIfInErrors, idx, row, pollTime, sysUpTime, discontTime, 0)
 			im.ErrorsTxRate = p.computeCounterRate(OIDIfOutErrors, idx, row, pollTime, sysUpTime, discontTime, 0)
 			im.DiscardsRxRate = p.computeCounterRate(OIDIfInDiscards, idx, row, pollTime, sysUpTime, discontTime, 0)
@@ -682,7 +725,17 @@ func (p *DevicePoller) computeCounterRate(
 	val := pduToUint64(pdu)
 	key := oid + "." + idx
 
-	rate, valid := p.rates.ComputeRate(key, val, pollTime, sysUpTime, discontTime, maxRate)
+	// HC counters are 64-bit Counter64; everything else (including 32-bit octet/packet
+	// fallbacks and error/discard counters) is 32-bit Counter32.
+	width := snmplib.Counter32
+	if p.useHC {
+		switch oid {
+		case OIDIfHCInOctets, OIDIfHCOutOctets, OIDIfHCInUcastPkts, OIDIfHCOutUcastPkts:
+			width = snmplib.Counter64
+		}
+	}
+
+	rate, valid := p.rates.ComputeRateWith(key, val, pollTime, sysUpTime, discontTime, maxRate, width)
 	if !valid {
 		return nil
 	}

@@ -432,3 +432,54 @@ func TestFormatPDUValue_NoFormat(t *testing.T) {
 		t.Error("expected non-empty fallback string")
 	}
 }
+
+func TestMetricResolver_TagCacheTTL(t *testing.T) {
+	snap := loadSnap(t, "resolver-test.snmprec")
+	client := newCountingMockClient("10.0.0.1", snap)
+	logger := zap.NewNop()
+	rates := snmplib.NewRateCalculator(true, logger)
+
+	prof := &profile.DDProfile{
+		Metrics: []profile.DDMetricConfig{
+			{
+				MIB:   "IF-MIB",
+				Table: &profile.DDTableRef{OID: "1.3.6.1.2.1.31.1.1", Name: "ifXTable"},
+				Symbols: []profile.DDSymbol{
+					{OID: "1.3.6.1.2.1.31.1.1.1.6", Name: "ifHCInOctets"},
+				},
+				MetricTags: []profile.DDMetricTag{
+					{Symbol: &profile.DDSymbol{OID: "1.3.6.1.2.1.31.1.1.1.1", Name: "ifName"}, Tag: "interface"},
+				},
+			},
+		},
+	}
+
+	resolver := NewMetricResolver(client, prof, rates, logger)
+	resolver.tagCacheTTL = 5 * time.Minute
+
+	tagOID := ".1.3.6.1.2.1.31.1.1.1.1" // ifName
+
+	// First resolve — should walk the tag column.
+	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	resolver.Resolve(context.Background(), 100, t0)
+	walkCount1 := client.WalkCount(tagOID)
+	if walkCount1 == 0 {
+		t.Fatal("expected at least 1 walk of tag column on first resolve")
+	}
+
+	// Second resolve within TTL — should NOT re-walk the tag column.
+	t1 := t0.Add(2 * time.Minute) // within 5m TTL
+	resolver.Resolve(context.Background(), 200, t1)
+	walkCount2 := client.WalkCount(tagOID)
+	if walkCount2 != walkCount1 {
+		t.Errorf("expected tag column walk count to stay at %d within TTL, got %d", walkCount1, walkCount2)
+	}
+
+	// Third resolve after TTL expiry — should re-walk.
+	t2 := t0.Add(6 * time.Minute) // past 5m TTL
+	resolver.Resolve(context.Background(), 300, t2)
+	walkCount3 := client.WalkCount(tagOID)
+	if walkCount3 <= walkCount2 {
+		t.Errorf("expected tag column to be re-walked after TTL, walk count stayed at %d", walkCount3)
+	}
+}

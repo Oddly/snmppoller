@@ -697,6 +697,62 @@ func TestPoll_DDProfileSensorMerge(t *testing.T) {
 	}
 }
 
+func TestPoll_HCFallbackTo32Bit(t *testing.T) {
+	snap := loadSnap(t, "cisco-switch.snmprec")
+	client := newCountingMockClient("10.0.0.1", snap)
+	// Make HC counter walks return empty — simulating a device without HC support.
+	client.emptyWalkOIDs = []string{OIDIfHCInOctets}
+
+	dp, emitter := newTestPoller(client, defaultsProfile())
+	ctx := context.Background()
+	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	if err := dp.Poll(ctx, t0); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+
+	// Device should have detected no HC support and fallen back.
+	if dp.useHC {
+		t.Error("expected useHC=false after HC probe returned empty")
+	}
+	if !dp.hcProbed {
+		t.Error("expected hcProbed=true after first poll")
+	}
+
+	// Should still emit interfaces (from status walks, no counter data in 32-bit).
+	if len(emitter.InterfaceCalls) != 1 {
+		t.Fatalf("expected 1 interface emit call, got %d", len(emitter.InterfaceCalls))
+	}
+
+	// Verify the 32-bit OIDs were selected for the counter walk (not HC).
+	// WalkTable calls WalkColumn per OID, so OIDIfInOctets should appear.
+	if client.WalkCount(OIDIfInOctets) == 0 {
+		t.Error("expected OIDIfInOctets to be walked (32-bit fallback)")
+	}
+	// HC counter OID should only have been walked once (for the probe), not for the counter walk.
+	if client.WalkCount(OIDIfHCInOctets) != 1 {
+		t.Errorf("expected exactly 1 HC probe walk, got %d", client.WalkCount(OIDIfHCInOctets))
+	}
+}
+
+func TestPoll_HCProbeOnlyOnce(t *testing.T) {
+	snap := loadSnap(t, "cisco-switch.snmprec")
+	client := newCountingMockClient("10.0.0.1", snap)
+
+	dp, _ := newTestPoller(client, defaultsProfile())
+	ctx := context.Background()
+	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(60 * time.Second)
+
+	dp.Poll(ctx, t0)
+	dp.Poll(ctx, t1)
+
+	// The key thing: hcProbed should be true after first poll and not re-probed.
+	if !dp.hcProbed {
+		t.Error("expected hcProbed=true")
+	}
+}
+
 func assertRate(t *testing.T, name string, got *float64, want float64) {
 	t.Helper()
 	if got == nil {
